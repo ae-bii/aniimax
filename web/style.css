@@ -1854,7 +1854,7 @@ details.explain p {
 
 .job-step {
     display: inline-block;
-    min-width: 5.5rem;
+    width: 5.75rem;
     color: var(--text-muted);
     font-size: 0.75rem;
 }
@@ -1889,26 +1889,10 @@ details.explain p {
     }
 
     .recipe-table td.recipe-name {
-        justify-content: flex-start;
-        gap: 0;
+        display: block;
         font-weight: 600;
         text-align: left;
         padding-bottom: 0.3rem;
-    }
-
-    /* The "not checked" tooltip hangs from the name cell, not the icon, so a long name can't
-       push it past the edge. */
-    .recipe-table td.recipe-name {
-        position: relative;
-    }
-
-    .recipe-table td.recipe-name .info-icon {
-        position: static;
-    }
-
-    .recipe-table td.recipe-name [data-tooltip]::after {
-        left: 0;
-        transform: none;
     }
 
     .recipe-table td.empty {
@@ -1924,7 +1908,8 @@ details.explain p {
     }
 
     .recipe-table .job-list {
-        align-items: flex-end;
+        align-items: flex-start;
+        text-align: left;
     }
 
     .recipe-table .recipe-best {
@@ -1949,10 +1934,45 @@ details.explain p {
     transform: none;
 }
 
-/* Time and Sell stay on one line; Inputs wraps instead. */
+/* Keep individual time and currency values together. */
 .recipe-table td:nth-child(5),
 .recipe-table td:nth-child(6) {
     white-space: nowrap;
+}
+
+@media (min-width: 601px) {
+    .compact-recipes th,
+    .compact-recipes td {
+        padding: 0.42rem 0.3rem;
+        vertical-align: middle;
+    }
+
+    .farmland-recipes th,
+    .farmland-recipes td {
+        padding: 0.3rem 0.25rem;
+        vertical-align: middle;
+    }
+
+    .recipe-table th:nth-child(6),
+    .recipe-table td:nth-child(6) {
+        text-align: center;
+    }
+
+    .farmland-recipes .job-list {
+        gap: 0.12rem;
+        line-height: 1.25;
+    }
+
+    .farmland-recipes .ability {
+        padding: 0 0.35rem;
+    }
+}
+
+.recipe-environment {
+    width: 1.25rem;
+    height: 1.25rem;
+    vertical-align: middle;
+    border-radius: 0.25rem;
 }
 
 /* Recipes: special recipes and recipes to skip */
@@ -2090,15 +2110,144 @@ tr:hover .skip-row,
     margin-left: 0.35rem;
 }
 
-/* An event that has ended: its recipes stay listed for reference, muted. */
-.tag.ended {
-    color: var(--text-muted);
-    background: color-mix(in srgb, var(--text-muted) 14%, transparent);
-    margin-left: 0.35rem;
+/* A row the player picked under Planting and Crafting. */
+.tag.picked {
+    color: var(--accent);
+    border: 1px solid var(--accent);
 }
 
-.recipe-table tr.ended {
+/* Planting and Crafting: what the player wants made whatever the plan would rather do. */
+.commitments {
+    margin: 0 0 1.25rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--border);
+}
+
+.commitments h3 {
+    margin-bottom: 0.4rem;
+}
+
+.commitments .assume-title {
+    margin-top: 1.1rem;
+}
+
+.commit-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    max-width: 28rem;
+}
+
+.commit-list:not(:empty) {
+    margin-top: 0.6rem;
+}
+
+.commit-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 4.5rem 3.6rem 1.3rem;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.3rem 0.3rem 0.3rem 0.75rem;
+    background: var(--surface-2);
+    border-radius: 8px;
+    font-size: 0.88rem;
+}
+
+.commit-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.commit-row input {
+    width: 100%;
+    padding: 0.3rem 0.45rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font: inherit;
+    text-align: right;
+}
+
+.commit-row input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+.commit-unit {
     color: var(--text-muted);
+    font-size: 0.8rem;
+}
+
+.commit-row button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.3rem;
+    height: 1.3rem;
+    padding: 0;
+    background: none;
+    border: none;
+    border-radius: 50%;
+    color: var(--text-muted);
+    font-size: 0.7rem;
+    cursor: pointer;
+}
+
+.commit-row button:hover {
+    background: var(--border);
+    color: var(--text);
+}
+
+.commit-warnings {
+    margin: 0.75rem 0 0;
+    padding-left: 1.1rem;
+    max-width: 28rem;
+    font-size: 0.82rem;
+    color: var(--warning);
+}
+
+.plan-committed {
+    margin: 0.5rem 0 0;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.plan-committed-title {
+    margin: 0;
+}
+
+.plan-committed ul {
+    margin: 0.2rem 0 0;
+    padding-left: 1.1rem;
+}
+
+.plan-committed li.unmet {
+    color: var(--warning);
+}
+
+.recipe-table .recipe-points {
+    display: block;
+}
+
+.recipe-table td[data-label="Sell"] {
+    font-variant-numeric: tabular-nums;
+}
+
+.recipe-table tbody tr td.recipe-name {
+    color: var(--text);
+    padding-inline: 0.65rem;
+}
+
+.recipe-table .unverified .recipe-name {
+    color: color-mix(in srgb, var(--text) 80%, #ffda69);
+}
+
+.recipe-name .tag.special {
+    display: block;
+    width: fit-content;
+    margin: 0.12rem 0 0 -0.45rem;
 }
 
 /* "Fill from RV level" in advanced mode. */
@@ -2432,7 +2581,7 @@ tr:hover .skip-row,
     vertical-align: super;
 }
 
-/* Harvest Moon Festival: a switch, then the season's inputs while it's on. */
+/* Seasonal events: a switch, then the event picker and its inputs while it's on. */
 .season {
     margin: 0 0 1.25rem;
 }
@@ -2537,6 +2686,24 @@ tr:hover .skip-row,
     fill: var(--text);
     font-weight: 600;
     pointer-events: none;
+}
+
+/* What a piece makes, under its initials (the "Show recipe" toggle). */
+.layout-svg .layout-recipe {
+    font-weight: 500;
+}
+
+/* Zoomed in (Ctrl + scroll), the layout can be dragged around. */
+.layout-svg.zoomed {
+    cursor: grab;
+}
+
+.layout-svg.panning {
+    cursor: grabbing;
+}
+
+.layout-zoom-hint {
+    margin: 0.5rem 0 0;
 }
 
 .layout-storage {
@@ -2888,3 +3055,5 @@ tr:hover .skip-row,
         animation: none;
     }
 }
+
+#facilities-modal-container [hidden] { display: none; }

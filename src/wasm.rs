@@ -1,4 +1,4 @@
-﻿//! WebAssembly bindings for Aniimax.
+//! WebAssembly bindings for Aniimax.
 //!
 //! This module provides JavaScript-accessible functions for the production optimizer.
 
@@ -171,50 +171,30 @@ fn format_time(seconds: f64) -> String {
     }
 }
 
-/// Get embedded production data.
-/// This embeds the CSV data directly into the WASM binary.
-/// The Harvest Moon Festival's recipes, watered like everything else.
-fn embedded_season_items() -> Vec<ProductionItem> {
-    let mut season = crate::data::parse_season(include_str!("../data/harvest_moon_festival.csv"))
-        .expect("embedded harvest_moon_festival.csv is valid");
+/// The embedded CSV for a season id (see [`crate::data::SEASON_FILES`]), or `None` for an unknown
+/// one. Every entry there needs a line here too, since `include_str!` takes only a literal.
+fn embedded_season_csv(id: &str) -> Option<&'static str> {
+    match id {
+        "magical_wonder_night" => Some(include_str!("../data/magical_wonder_night.csv")),
+        "harvest_moon_festival" => Some(include_str!("../data/harvest_moon_festival.csv")),
+        _ => None,
+    }
+}
+
+/// A season's recipes, watered like everything else; none for an unknown id.
+fn embedded_season_items(id: &str) -> Vec<ProductionItem> {
+    let Some(csv) = embedded_season_csv(id) else { return Vec::new() };
+    let mut season = crate::data::parse_season(csv).unwrap_or_else(|e| panic!("embedded season {id} is invalid: {e}"));
     crate::models::apply_watering(&mut season);
     season
 }
 
+/// Get embedded production data.
+/// This embeds the CSV data directly into the WASM binary.
 fn get_embedded_items() -> Vec<ProductionItem> {
     use csv::ReaderBuilder;
 
-    // Helper to parse module requirement string
-    fn parse_module_requirement(req: &Option<String>) -> Option<(String, u32)> {
-        req.as_ref().and_then(|s| {
-            let s = s.trim();
-            if s.is_empty() {
-                return None;
-            }
-            let parts: Vec<&str> = s.split(':').collect();
-            if parts.len() == 2 {
-                if let Ok(level) = parts[1].parse::<u32>() {
-                    return Some((parts[0].to_string(), level));
-                }
-            }
-            None
-        })
-    }
-
-    // Helper to parse semicolon-separated raw material names
-    fn parse_raw_materials(s: &str) -> Vec<String> {
-        s.split(';')
-            .map(|part| part.trim().to_string())
-            .filter(|part| !part.is_empty())
-            .collect()
-    }
-
-    // Helper to parse semicolon-separated required amounts
-    fn parse_required_amounts(s: &str) -> Vec<u32> {
-        s.split(';')
-            .filter_map(|part| part.trim().parse::<u32>().ok())
-            .collect()
-    }
+    use crate::data::{parse_module_requirement, parse_raw_materials, parse_required_amounts};
 
     let mut items = Vec::new();
 
@@ -696,6 +676,12 @@ fn default_true() -> bool {
 /// rate and facility plan, with no goal amount (see [`JsGoalInput`] for that).
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsPlanInput {
+    #[serde(default)]
+    pub level_up_strategy: bool,
+    #[serde(default)]
+    electric_units: Vec<crate::electrical::ElectricUnit>,
+    #[serde(default)]
+    generator_staff: Vec<usize>,
     /// `"coins"` (matches `ProductionItem::sell_currency`), or a byproduct
     /// pseudo-currency target: `"wood_blocks"`/`"mineral_sand"`; see
     /// `crate::optimizer::byproduct_resource_name`.
@@ -747,14 +733,63 @@ pub struct JsPlanInput {
     /// before it allow.
     #[serde(default)]
     pub priorities: Vec<String>,
-    /// Whether plans may use the Harvest Moon Festival's recipes. Its points are the priority
+    /// The season whose recipes plans may use, by id (e.g. `"magical_wonder_night"`; see
+    /// [`crate::data::SEASON_FILES`]), or `None` outside one. Its points are the priority
     /// `"season_points"` (see [`crate::models::SEASON_POINTS`]).
     #[serde(default)]
-    pub season: bool,
-    /// During the season, the most of its currency (Moonray Wheat) a day the player can spend on
-    /// seeds; `None` for no limit.
+    pub season: Option<String>,
+    /// During the season, the most of its currency (e.g. Weird Jelly Beans) a day the player can
+    /// spend on seeds; `None` for no limit.
     #[serde(default)]
     pub season_currency_per_day: Option<f64>,
+    /// What the player makes whatever the plan would rather do, e.g. `[{"item": "strawberry",
+    /// "units": 2}]` for two Farmland plots of strawberries (see [`crate::models::Commitment`]).
+    #[serde(default)]
+    pub commitments: Vec<JsCommitment>,
+}
+
+/// One of [`JsPlanInput::commitments`]: `{"item", "units"}` for plots or machines kept busy on
+/// it, or `{"item", "per_day"}` for an amount a day set aside (see
+/// [`crate::models::CommitmentKind`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsCommitment {
+    pub item: String,
+    #[serde(default)]
+    pub units: Option<u32>,
+    #[serde(default)]
+    pub per_day: Option<f64>,
+}
+
+impl JsCommitment {
+    fn commitment(&self) -> Option<crate::models::Commitment> {
+        use crate::models::CommitmentKind;
+        let (amount, kind) = match (self.units, self.per_day) {
+            (Some(units), _) => (units as f64, CommitmentKind::Units),
+            (None, Some(per_day)) => (per_day, CommitmentKind::PerDay),
+            (None, None) => return None,
+        };
+        (amount.is_finite() && amount > 0.0).then(|| crate::models::Commitment { item: self.item.clone(), amount, kind })
+    }
+}
+
+/// How a plan keeps one of the player's commitments (see [`JsPlanInput::commitments`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JsCommitmentReport {
+    pub item: String,
+    /// `"units"` or `"per_day"`.
+    pub kind: String,
+    /// What the player asked for: units, or how many a day.
+    pub amount: f64,
+    /// The facility that makes it.
+    pub facility: Option<String>,
+    /// `false` when nothing the player has can make it, so the plan leaves it out.
+    pub possible: bool,
+    /// Units the plan keeps busy making it: at least `held` for `"units"`, when possible.
+    pub busy: f64,
+    /// Units the plan has to keep busy: `amount`, or less when season crops kept busy all day
+    /// would take more seeds than the day's season budget (see
+    /// [`crate::exact::CommitmentStatus::held`]).
+    pub held: f64,
 }
 
 /// The player's Aniimo, and what the page knows of the facilities they work (see
@@ -1219,6 +1254,9 @@ pub struct JsProductionPlan {
     /// building kind a member staffs.
     #[serde(default)]
     pub staffing: Vec<(String, usize, f64)>,
+    /// How the plan keeps each of the player's commitments, in the order given.
+    #[serde(default)]
+    pub commitments: Vec<JsCommitmentReport>,
 }
 
 /// What a plan makes of one priority.
@@ -1281,6 +1319,7 @@ fn empty_production_plan(success: bool, error: Option<String>) -> JsProductionPl
         priorities: vec![],
         season_points: None,
         staffing: Vec::new(),
+        commitments: Vec::new(),
     }
 }
 
@@ -1373,18 +1412,29 @@ pub fn exact_byproduct_problems(input_json: &str) -> String {
 /// The model for the most of one priority `target` (see [`JsPlanInput::priorities`]) this
 /// homeland can make while keeping every floor in `stage_json` (the priorities before it):
 /// `{"lp", "variables", "tiebreak"}` as in [`exact_problem`]. The caller solves it and adds
-/// `[target, per second]` to the floors for the next priority and the final coin solve.
+/// `[target, per second]` to the floors for the next priority and the final coin solve. With a
+/// level-up pace in the stage (the season's points during a level-up), it keeps that pace too,
+/// coins paying for the level-up (see [`crate::exact::Goal::MostWhileLevelingUp`]).
 #[wasm_bindgen]
 pub fn exact_priority_problem(input_json: &str, stage_json: &str, target: &str) -> String {
     let stage: JsStage = serde_json::from_str(stage_json).unwrap_or_default();
     let lp = match PreparedInput::from_json(input_json) {
-        Ok(prepared) => crate::exact::write_lp(
-            &prepared.items,
-            target,
-            &prepared.facility_counts,
-            &prepared.module_levels,
-            crate::exact::Goal::Earn { floors: &stage.floors },
-        ),
+        Ok(prepared) => match (&prepared.input.level_up, stage.pace) {
+            (Some(level_up), Some(pace)) => crate::exact::write_lp(
+                &prepared.items,
+                &prepared.input.currency,
+                &prepared.facility_counts,
+                &prepared.module_levels,
+                crate::exact::Goal::MostWhileLevelingUp(level_up, pace, target),
+            ),
+            _ => crate::exact::write_lp(
+                &prepared.items,
+                target,
+                &prepared.facility_counts,
+                &prepared.module_levels,
+                crate::exact::Goal::Earn { floors: &stage.floors },
+            ),
+        },
         Err(_) => Default::default(),
     };
     lp_json(&lp)
@@ -1415,7 +1465,8 @@ pub fn exact_level_up_problem(input_json: &str) -> String {
 /// What the earlier solves settled, for [`exact_problem`] and [`exact_plan`].
 #[derive(Debug, Clone, Default, Deserialize)]
 struct JsStage {
-    /// `[[byproduct, per second], ...]` from [`exact_byproduct_problems`].
+    /// `[[byproduct or currency, per second], ...]` from [`exact_byproduct_problems`], the
+    /// priorities, or during a level-up the season's points.
     #[serde(default)]
     floors: Vec<(String, f64)>,
     /// Level-ups per day from [`exact_level_up_problem`].
@@ -1431,8 +1482,8 @@ struct JsStage {
 impl JsStage {
     fn goal<'a>(&'a self, input: &'a JsPlanInput) -> crate::exact::Goal<'a> {
         match (&input.level_up, self.pace, self.coins) {
-            (Some(level_up), Some(pace), Some(coins)) => crate::exact::Goal::StockUp(level_up, pace, coins),
-            (Some(level_up), Some(pace), None) => crate::exact::Goal::EarnWhileLevelingUp(level_up, pace),
+            (Some(level_up), Some(pace), Some(coins)) => crate::exact::Goal::StockUp(level_up, pace, coins, &self.floors),
+            (Some(level_up), Some(pace), None) => crate::exact::Goal::EarnWhileLevelingUp(level_up, pace, &self.floors),
             _ => crate::exact::Goal::Earn { floors: &self.floors },
         }
     }
@@ -1492,7 +1543,7 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
     let currency = prepared.input.currency.clone();
     let goal = stage.goal(&prepared.input);
     let level_up = match goal {
-        crate::exact::Goal::EarnWhileLevelingUp(level_up, _) | crate::exact::Goal::StockUp(level_up, ..) => Some(level_up),
+        crate::exact::Goal::EarnWhileLevelingUp(level_up, ..) | crate::exact::Goal::StockUp(level_up, ..) => Some(level_up),
         _ => None,
     };
     let Some(exact) = crate::exact::plan_from_values(
@@ -1524,7 +1575,23 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
     let mut js = prepared.to_js(plan, Some(proof));
     js.level_up = report;
     js.staffing = exact.staffing.clone();
-    if prepared.input.season {
+    js.commitments = crate::exact::commitment_status(&prepared.items, &prepared.facility_counts, &prepared.module_levels)
+        .into_iter()
+        .map(|status| JsCommitmentReport {
+            busy: crate::exact::busy_making(&exact, &prepared.items, &status.commitment.item),
+            kind: match status.commitment.kind {
+                crate::models::CommitmentKind::Units => "units",
+                crate::models::CommitmentKind::PerDay => "per_day",
+            }
+            .to_string(),
+            amount: status.commitment.amount,
+            held: status.held,
+            item: status.commitment.item,
+            facility: status.facility,
+            possible: status.possible,
+        })
+        .collect();
+    if prepared.input.season.is_some() {
         js.season_points = Some(crate::exact::target_rate(&exact, &prepared.items, crate::models::SEASON_POINTS));
     }
     js.priorities = prepared
@@ -1538,7 +1605,43 @@ pub fn exact_plan(input_json: &str, stage_json: &str, solution_json: &str) -> St
             streams: crate::exact::target_streams(&exact, &prepared.items, target),
         })
         .collect();
-    serde_json::to_string(&js).unwrap_or_default()
+    let mut achieved: Vec<(String, f64)> = Vec::new();
+    if prepared.input.prioritize_byproducts && currency == "coins" && prepared.input.level_up.is_none() {
+        for name in ["Mineral Sand", "Wood Blocks"] {
+            achieved.push((name.into(), crate::exact::target_rate(&exact, &prepared.items, name)));
+        }
+    }
+    achieved.extend(js.priorities.iter().map(|p| (p.target.clone(), p.per_second)));
+    let mut reserve = 0.0;
+    if prepared.input.level_up.is_some() {
+        let mut pace = 0.0;
+        if let Some(report) = &js.level_up {
+            let seconds = report.requirements.iter().filter_map(|r| r.seconds).fold(0.0, f64::max);
+            if report.requirements.iter().all(|r| r.seconds.is_some()) {
+                pace = crate::exact::PACE_UNIT / seconds.max(1.0);
+            }
+            for r in &report.requirements {
+                if r.name != currency && r.need > 0.0 {
+                    let excess = r.per_second * crate::exact::PACE_UNIT - (r.need - r.have) * exact.pace.unwrap_or(0.0);
+                    reserve += excess.max(0.0) / r.need;
+                }
+            }
+        }
+        achieved.push(("Level-ups/day".into(), pace));
+    }
+    if prepared.input.level_up_strategy && prepared.input.season.is_some() {
+        achieved.push(("season_points".into(), js.season_points.unwrap_or(0.0)));
+    }
+    achieved.push((currency, exact.rate_per_second));
+    if prepared.input.level_up.is_some() { achieved.push(("Level-up surplus/day".into(), reserve)); }
+    let mut batches = std::collections::BTreeMap::<&str, f64>::new();
+    for (name, rate) in &exact.recipe_rates {
+        *batches.entry(crate::models::base_item_name(name)).or_default() += rate;
+    }
+    let mut output = serde_json::to_value(js).expect("serializable production plan");
+    output["achieved"] = serde_json::json!(achieved);
+    output["batches_per_second"] = serde_json::json!(batches);
+    output.to_string()
 }
 
 /// How long `exact`, a level-up plan, takes to cover each of the level-up's costs.
@@ -1622,14 +1725,13 @@ impl PreparedInput {
             crafting_module: input.modules.crafting_module,
         };
         let mut items = get_embedded_items();
-        if input.season {
-            let mut season = embedded_season_items();
+        if let Some(id) = input.season.as_deref() {
+            let mut season = embedded_season_items(id);
             for terms in season.iter_mut().filter_map(|item| item.season.as_mut()) {
                 terms.currency_per_day = input.season_currency_per_day.map(|budget| budget.max(0.0));
             }
             items.extend(season);
         }
-        items.retain(|item| !input.exclude.iter().any(|name| name == crate::models::base_item_name(&item.name)));
         let setup = input
             .aniimo
             .as_deref()
@@ -1637,10 +1739,25 @@ impl PreparedInput {
         let requirements = embedded_aniimo_requirements();
         let grower_steps = embedded_grower_steps();
         let mut facility_counts = facility_counts;
-        let crew = match (input.aniimo.as_deref(), &input.roster) {
+        facility_counts.set_commitments(
+            input.commitments.iter().filter_map(JsCommitment::commitment).collect(),
+        );
+        let mut crew = match (input.aniimo.as_deref(), &input.roster) {
             (Some(name), Some(roster)) if name.starts_with("roster") => Some(roster.crew()),
             _ => None,
         };
+        let error = |msg| serde_json::to_string(&empty_production_plan(false, Some(msg))).unwrap_or_default();
+        if let Some(crew) = &mut crew {
+            for index in &input.generator_staff {
+                let member = crew.members.get_mut(*index).filter(|m| m.count > 0 && m.level("Lightning") > 0)
+                    .ok_or_else(|| error("Generator requires an available Lightning Aniimo".into()))?;
+                member.count -= 1;
+            }
+        }
+        let mut electric = crate::electrical::electric_recipes(&input.electric_units, &mut facility_counts, &items, &requirements).map_err(error)?;
+        let included = |item: &ProductionItem| !input.exclude.iter().any(|name| name == crate::models::base_item_name(&item.name));
+        items.retain(included);
+        electric.retain(included);
         match (&crew, &setup) {
             (Some(crew), _) => {
                 items = crate::models::crew_variants(items, crew, &requirements, &grower_steps);
@@ -1649,6 +1766,7 @@ impl PreparedInput {
             (None, Some(setup)) => requirements.apply(setup, &mut items),
             (None, None) => workers_from(&input.workers).apply(&requirements, &mut items),
         }
+        items.extend(electric);
         Ok(PreparedInput { input, facility_counts, module_levels, items, setup, crew, requirements, grower_steps })
     }
 
@@ -1697,9 +1815,12 @@ impl PreparedInput {
                     }
                     _ => None,
                 });
+                let powered = step.facility.contains(" / E");
+                let aniimo = aniimo.filter(|_| !powered);
                 let aniimo_tasks = self
                     .setup
                     .as_ref()
+                    .filter(|_| !powered)
                     .map(|setup| aniimo_tasks_for(&step, setup, &self.requirements, &self.grower_steps))
                     .unwrap_or_default();
                 JsPlanStep { aniimo, aniimo_tasks, ..step.into() }
@@ -1714,7 +1835,7 @@ impl PreparedInput {
             })
             .collect();
         // The exact planner sets its own (see `exact_plan`); this is for the backup planner's.
-        let season_points = self.input.season.then(|| income_streams.iter().map(|s| s.units_per_second * s.points).sum());
+        let season_points = self.input.season.is_some().then(|| income_streams.iter().map(|s| s.units_per_second * s.points).sum());
         JsProductionPlan {
             success: true,
             error: None,
@@ -1733,6 +1854,7 @@ impl PreparedInput {
             priorities: vec![],
             season_points,
             staffing: Vec::new(),
+            commitments: Vec::new(),
         }
     }
 }
@@ -1903,6 +2025,7 @@ pub fn get_available_items(input_json: &str) -> String {
 /// every recipe in the game data so the page can show what's needed to unlock each one.
 #[derive(Serialize)]
 struct RecipeInfo {
+    electric_seconds: Option<f64>,
     name: String,
     facility: String,
     facility_level: u32,
@@ -1912,6 +2035,8 @@ struct RecipeInfo {
     /// Set for Aniimo-worked items, whose real time depends on the Aniimo; see
     /// [`crate::models::Worker`].
     workload: Option<f64>,
+    energy: Option<f64>,
+    season_points: Option<f64>,
     yield_amount: u32,
     cost: Option<f64>,
     raw_materials: Option<Vec<String>>,
@@ -1931,25 +2056,33 @@ struct RecipeInfo {
     /// The item its byproduct is used as in other recipes, e.g. `mineral_sand` for Mineral Sand
     /// (see [`crate::models::BYPRODUCT_ITEMS`]).
     byproduct_item: Option<String>,
-    /// Whether it's a season recipe (see [`crate::models::SeasonTerms`]).
-    season: bool,
+    /// The season it belongs to, by id (see [`crate::data::SEASON_FILES`]); `None` for a recipe
+    /// that's always available.
+    season: Option<String>,
     /// For a season crop, the season currency its seeds cost a batch.
     season_seed_cost: Option<f64>,
 }
 
-/// Get the full recipe list for every item in the game data, grouped by nothing in particular
-/// (the caller groups by facility); used by the facilities reference page.
+/// Get the full recipe list for every item in the game data, every season's included, grouped by
+/// nothing in particular (the caller groups by facility); used by the facilities reference page.
 #[wasm_bindgen]
 pub fn get_all_items() -> String {
     let mut items = get_embedded_items();
-    items.extend(embedded_season_items());
+    let mut season_of: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    for (id, _) in crate::data::SEASON_FILES {
+        let season = embedded_season_items(id);
+        season_of.extend(season.iter().map(|item| (item.name.clone(), id)));
+        items.extend(season);
+    }
     let requirements = embedded_aniimo_requirements();
     let unverified = embedded_unverified();
     let grower_steps = embedded_grower_steps();
+    let electrical_times = crate::electrical::electrical_times();
     let recipes: Vec<RecipeInfo> = items
         .iter()
         .filter(|item| !item.name.ends_with(crate::models::UNCOVERED_SUFFIX))
         .map(|item| RecipeInfo {
+            electric_seconds: electrical_times.get(item.name.as_str()).copied(),
             name: item.name.clone(),
             facility: item.facility.clone(),
             facility_level: item.facility_level,
@@ -1957,6 +2090,8 @@ pub fn get_all_items() -> String {
             sell_value: item.sell_value,
             production_time: item.production_time,
             workload: item.workload,
+            energy: item.energy,
+            season_points: item.season.map(|s| s.points),
             yield_amount: item.yield_amount,
             cost: item.cost,
             raw_materials: item.raw_materials.clone(),
@@ -1968,7 +2103,7 @@ pub fn get_all_items() -> String {
             jobs: grower_steps.get(&item.name).iter().map(|s| (s.step.clone(), s.ability.clone(), s.min_level)).collect(),
             environment: item.environment.clone(),
             byproduct_item: item.byproduct.as_ref().and_then(|(resource, _)| crate::models::byproduct_item(resource)).map(str::to_string),
-            season: item.season.is_some(),
+            season: season_of.get(&item.name).map(|id| id.to_string()),
             season_seed_cost: item.season.map(|s| s.seed_cost).filter(|&cost| cost > 0.0),
         })
         .collect();
@@ -1979,6 +2114,38 @@ pub fn get_all_items() -> String {
 #[cfg(test)]
 mod tests {
     use super::{embedded_aniimo_requirements, embedded_grower_steps, get_embedded_items};
+
+    #[test]
+    fn electric_mine_uses_only_its_owned_tier_and_reserves_its_generator_worker() {
+        let input = serde_json::json!({
+            "facilities": {"Mine":[{"count":1,"level":2},{"count":1,"level":4}]},
+            "electric_units":[{"facility":"Mine","level":4,"number":1,"efficiency":1.2}],
+            "aniimo":"roster",
+            "roster":{"members":[{"count":1,"abilities":{"Lightning":3,"Earth":4},"personalities":[]}],
+                "residents":[],"environment":{},"personalities":{}},
+            "generator_staff":[0]
+        });
+        let prepared = super::PreparedInput::from_json(&input.to_string()).unwrap();
+        assert_eq!(prepared.facility_counts.get_count("Mine"), 1);
+        assert!(!prepared.facility_counts.can_produce("Mine", 4));
+        assert_eq!(prepared.crew.unwrap().members[0].count, 0);
+        let copper = prepared.items.iter().find(|item| item.name == "copper_ore__grid0").unwrap();
+        assert_eq!(copper.production_time, 1500.0);
+        assert!(copper.crew.is_none());
+    }
+
+    #[test]
+    fn current_electrical_recipes_have_reference_times() {
+        let times = crate::electrical::electrical_times();
+        let mut items = get_embedded_items();
+        for (id, _) in crate::data::SEASON_FILES { items.extend(super::embedded_season_items(id)); }
+        let eligible: std::collections::HashSet<_> = items.iter()
+            .filter(|item| times.contains_key(item.name.as_str())).map(|item| &item.facility).collect();
+        assert_eq!(eligible.len(), 16);
+        for item in items.iter().filter(|item| eligible.contains(&item.facility)) {
+            assert!(times.get(item.name.as_str()).is_some_and(|t| *t > 0.0), "{}", item.name);
+        }
+    }
 
     // Every crop and tree the web build knows has its Aniimo jobs listed.
     #[test]
@@ -2021,5 +2188,29 @@ mod tests {
 only in data/: {only_files:#?}
 only embedded: {only_embedded:#?}"
         );
+    }
+
+    // Every season in `SEASON_FILES` is embedded, matches its file, and has the same grower steps
+    // and Aniimo requirements as everything else.
+    #[test]
+    fn test_embedded_seasons_match_the_data_directory() {
+        let steps = embedded_grower_steps();
+        let reqs = embedded_aniimo_requirements();
+        for (id, file) in crate::data::SEASON_FILES {
+            let embedded = super::embedded_season_csv(id).unwrap_or_else(|| panic!("season {id} is not embedded"));
+            if let Ok(text) = std::fs::read_to_string(std::path::Path::new("data").join(file)) {
+                assert_eq!(text.replace("\r\n", "\n"), embedded.replace("\r\n", "\n"), "{file} differs from its embedded copy");
+            }
+            let items = super::embedded_season_items(id);
+            assert!(!items.is_empty(), "season {id} has no recipes");
+            for item in &items {
+                if item.facility == "Farmland" || item.facility == "Woodland" {
+                    assert!(!steps.get(&item.name).is_empty(), "{} has no embedded grower steps", item.name);
+                } else {
+                    assert!(reqs.get(&item.name).is_some(), "{} has no embedded Aniimo requirement", item.name);
+                }
+            }
+        }
+        assert!(super::embedded_season_items("no_such_season").is_empty());
     }
 }

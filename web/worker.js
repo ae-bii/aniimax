@@ -1,3 +1,5 @@
+import {placementCandidates, validatePlacement, comparePlans, keepsCommitments} from './electrical-planner.js';
+import { generator, gridPlan } from './electricity.js';
 // Web Worker hosting the wasm optimizer and the HiGHS solver. Solving can take long enough that
 // running it on the main thread would freeze the page's own rendering, which is what makes the
 // browser offer to kill the tab; every wasm call is dispatched through here instead, so the main
@@ -36,6 +38,9 @@ async function newHighs() {
 // Seconds HiGHS may search before settling for the best plan found so far.
 const EXACT_TIME_LIMIT = 30;
 
+// The season's points as a priority target (`SEASON_POINTS` in src/models.rs).
+const SEASON_POINTS = 'season_points';
+
 // HiGHS options for every solve.
 const SOLVE_OPTIONS = { mip_rel_gap: 0, time_limit: EXACT_TIME_LIMIT };
 
@@ -49,13 +54,20 @@ const STRICT_OPTIONS = { ...SOLVE_OPTIONS, mip_feasibility_tolerance: 1e-9 };
 // Solves one exact-planner model with HiGHS: `{ values, proven, objective }`, or null if HiGHS
 // found no plan at all. `objective` leaves out the model's tie-break (see `BUILDING_TIE_BREAK` in
 // exact.rs), so it's what the plan really makes and can be a floor for a later solve.
+let searchDeadline=Infinity;
+function budgetOptions(options) {
+    if (!Number.isFinite(searchDeadline)) return options;
+    const seconds=(searchDeadline-performance.now())/1000;
+    if (seconds<=0) throw Error('Search time budget reached');
+    return {...options,time_limit:Math.min(seconds,options.time_limit??EXACT_TIME_LIMIT)};
+}
 async function solveModel(problem, options = SOLVE_OPTIONS) {
-    let result = (await newHighs()).solve(problem.lp, options);
+    let result = (await newHighs()).solve(problem.lp, budgetOptions(options));
     if (result.Status === 'Infeasible') {
         // HiGHS's presolve can call a tightly constrained model infeasible when it isn't (seen on
         // the level-up stock solve, whose floors come from earlier solves); solving without it
         // settles it.
-        result = (await newHighs()).solve(problem.lp, { ...options, presolve: 'off' });
+        result = (await newHighs()).solve(problem.lp, budgetOptions({ ...options, presolve: 'off' }));
     }
     const proven = result.Status === 'Optimal';
     if (!proven && result.Status !== 'Time limit reached') return null;
@@ -81,10 +93,12 @@ function tiebreakOf(problem, values) {
 // each as the ones before it allow, then earns coins with what's left.
 // For the level-up strategy, it first finds the soonest level-up and requires the plan to keep
 // that pace; if the facilities can't make the level-up at all, the plan is for coins and says so.
+// During a season it then makes the most season points that pace allows, which the coin solve
+// keeps.
 // Returns the plan's JSON, or throws with the reason it couldn't, so the caller can fall back to
 // `find_plan` and say why. `step(key, state, proven)` reports each solve as it starts and ends,
 // and whether it proved its answer, for the page's progress card: `priority:<target>`,
-// `level_up`, `final`, `stock_up` and `check`. `first(top)` gets the plan's first solve with
+// `level_up`, `season`, `final`, `stock_up` and `check`. `first(top)` gets the plan's first solve with
 // nothing before it, `{ measure, objective, proven }`: the most of its first priority, its
 // level-up pace, or its Home Coins. The page's Opportunities solve that same model for the plan
 // as it stands, so they take it from here.
@@ -128,6 +142,22 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}) {
             levelUpNote = 'unreachable';
         }
     }
+    // During a season, a level-up plan makes as much of the season as that pace leaves room for
+    // (or, with the level-up out of reach, already in stock or past RV 22, as the homeland can),
+    // and the coin solve after it keeps those points. `level_up_strategy` says the player picked
+    // the level-up strategy even when there's no level-up left to plan (`level_up` is null at RV
+    // 22); the Priorities strategy ranks the points itself instead. Without this, season items only made it into a level-up
+    // plan when they happened to pay the most coins: the Harvest Moon Festival's did, Magical
+    // Wonder Night's (behind a Sunlamp, worth less) never do.
+    const input = JSON.parse(payload);
+    if (input.level_up_strategy && input.season) {
+        step('season', 'start');
+        const most = await solveModel(JSON.parse(exact_priority_problem(payload, JSON.stringify(stage), SEASON_POINTS)));
+        step('season', 'done', most?.proven);
+        if (!most) throw new Error('no plan found for the most season points');
+        allProven &&= most.proven;
+        if (most.objective > 1e-12) stage.floors.push([SEASON_POINTS, most.objective]);
+    }
     let stageJson = JSON.stringify(stage);
     let problem = JSON.parse(exact_problem(payload, stageJson));
     if (!problem.lp) throw new Error('this setup isn\'t covered by the exact planner');
@@ -140,7 +170,7 @@ async function exactPlanJson(pkg, payload, step = () => {}, first = () => {}) {
     let bound = solved.objective;
     if (!proven) {
         // The same model without whole units: the most any plan could earn.
-        const relaxed = (await newHighs()).solve(problem.lp.replace(/\nGeneral\n[\s\S]*\nEnd/, '\nEnd'), {});
+        const relaxed = (await newHighs()).solve(problem.lp.replace(/\nGeneral\n[\s\S]*\nEnd/, '\nEnd'), budgetOptions({}));
         if (Number.isFinite(relaxed.ObjectiveValue)) {
             bound = Math.max(bound, relaxed.ObjectiveValue + tiebreakOf(problem, columnValues(problem, relaxed)));
         }
@@ -241,10 +271,144 @@ async function rankImprovements(pkg, payload, report) {
 // difference is as likely to be the solver's tolerances as a real improvement.
 const RANK_MIN_GAIN = 1e-3;
 
+async function fixedPlan(pkg,input,network,step,first) {
+    const payload=JSON.stringify({...input,electric_units:network.electric_units,generator_staff:network.generator_staff});
+    const plan=JSON.parse(await exactPlanJson(pkg,payload,step,first));
+    if (!plan.success) throw Error(plan.error || 'No feasible production plan');
+    plan.electrical=network;
+    return plan;
+}
+
+function* rankedPlacements(ctx) {
+    const rooms=new Map(ctx.map.map(r=>[r.id,r]));
+    const candidates=placementCandidates(ctx);
+    let done=false;
+    while(!done) {
+        const batch=[];
+        for(let i=0;i<16;i++) {
+            const next=candidates.next();
+            if(next.done){done=true;break;}
+            let network;
+            try {network=validatePlacement(next.value,ctx);} catch(e) {continue;}
+            const score=network.equipment.reduce((s,n)=>{
+                if(!n.demand) return s;
+                const room=rooms.get(n.id), efficiency=network.grids[n.grid-1].efficiency;
+                const roster=ctx.input.aniimo?.startsWith('roster');
+                const relative=room.potential || (roster ? 0.65 : 0.15);
+                return s+relative*efficiency/1.2-(room.busy?1:0)+(roster && room.busy ? 0.65 : 0);
+            },0);
+            if(network.electric_units.length || ctx.reference.electrical)
+                batch.push({nodes:next.value,network,score});
+        }
+        yield* batch.sort((a,b)=>b.score-a.score);
+    }
+}
+
+async function searchPlacement(pkg,ctx,report) {
+    if(ctx.input.aniimo?.startsWith('roster') && !ctx.input.roster?.members?.some(m=>m.count>0 && m.abilities.Lightning>0))
+        throw Error('No available roster member has Lightning to run a generator.');
+    const start=performance.now(), cache=new Map(), seen=new Set();
+    searchDeadline=start+ctx.seconds*1000;
+    let evaluations=0, checked=0, failure='', hits=0;
+    try {
+        for (const {nodes,network} of rankedPlacements(ctx)) {
+            if(performance.now()>=searchDeadline || evaluations>=ctx.evaluations) break;
+            checked++;
+
+            const key=JSON.stringify([network.electric_units,network.generator_staff.slice().sort((a,b)=>a-b)]);
+            const placementKey=JSON.stringify(nodes.map(n=>[n.id,n.x,n.y,n.mode,n.member,n.lightning]));
+            if(seen.has(placementKey)) continue;
+            seen.add(placementKey);
+            const started=performance.now();
+            try {
+                const cached=cache.has(key);
+                let plan=cache.get(key);
+                if(cached) {
+                    hits++;
+                    if(!plan) continue;
+                    plan={...plan,electrical:network};
+                } else {
+                    evaluations++;
+                    report({evaluations,checked});
+                    plan=await fixedPlan(pkg,ctx.input,network,(stage,state)=>{if(state==='start') report({evaluations,checked,stage});});
+                    plan.fixed_proven_optimal=plan.proven_optimal;
+                    plan.proven_optimal=false;
+                    plan.upper_bound=null;
+                    cache.set(key,plan);
+                }
+                if(keepsCommitments(plan,ctx.reference)) report({plan,nodes,evaluations,checked,ms:cached?null:performance.now()-started});
+            } catch(e) {cache.set(key,null);failure=e.message;}
+        }
+        return {evaluations,checked,hits,ms:performance.now()-start,failure};
+    } finally {searchDeadline=Infinity;}
+}
+
+async function electricalPlan(pkg,input,step) {
+    const nodes=input.electricity.nodes;
+    const decisions=[];
+    nodes.forEach((node,index)=>{
+        const automaticWorker=node.facility===generator && node.member===-2 && input.aniimo?.startsWith('roster');
+        if (automaticWorker) {
+            const workers=input.roster.members.flatMap((member,i)=>member.count && member.abilities.Lightning ? [i] : []);
+            decisions.push({index,workers:true,options:node.mode==='auto' || !workers.length ? [-1,...workers] : workers});
+        } else if (node.mode==='auto') {
+            decisions.push({index,workers:false,options:[false,true]});
+        }
+    });
+    let best=null, bestChoice=[], lastError=null;
+    const seen=new Set();
+    async function evaluate(choice) {
+        const key=JSON.stringify(choice);
+        if (seen.has(key)) return;
+        seen.add(key);
+        const configured=nodes.map(node=>({...node}));
+        const enabled=new Set();
+        decisions.forEach(({index,workers},i)=>{
+            if (workers) {configured[index].member=choice[i];configured[index].automaticMember=true;}
+            if (workers ? choice[i]>=0 : choice[i]) enabled.add(index);
+        });
+        const network=gridPlan({...input,electricity:{...input.electricity,nodes:configured}},enabled);
+        try {
+            let top;
+            const plan=await fixedPlan(pkg,input,network,step,measure=>{top ||= measure;});
+            if (!best || (keepsCommitments(plan,best) && comparePlans(plan,best)>0)) {
+                best=plan;bestChoice=[...choice];
+                best.electrical=network;
+                best.measure_top=top;
+            }
+        } catch(e) {lastError=e.message;}
+    }
+    const combinations=decisions.reduce((n,d)=>n*d.options.length,1);
+    if (combinations<=8) {
+        let choices=[[]];
+        for (const {options} of decisions) choices=choices.flatMap(c=>options.map(option=>[...c,option]));
+        for (const choice of choices) await evaluate(choice);
+    } else {
+        const baseline=decisions.map(d=>d.options[0]);
+        await evaluate(baseline);
+        await evaluate(decisions.map(d=>d.options[d.options.length-1]));
+        for (const [i,d] of decisions.entries()) {
+            for (const option of d.options) {
+                const choice=[...(best ? bestChoice : baseline)];
+                choice[i]=option;
+                await evaluate(choice);
+            }
+        }
+    }
+    if (!best) throw Error(lastError||'No electrical configuration yielded a feasible plan');
+    if (decisions.length) {best.proven_optimal=false;best.upper_bound=null;}
+    return JSON.stringify(best);
+}
+
 self.onmessage = async (event) => {
     const { id, type, payload } = event.data;
     try {
         const pkg = await ready;
+        if(type==='electrical_search') {
+            const result=await searchPlacement(pkg,payload,progress=>self.postMessage({id,progress}));
+            self.postMessage({id,ok:true,result});
+            return;
+        }
         if (type === 'rank_improvements') {
             await rankImprovements(pkg, payload, (result) => self.postMessage({ id, type: 'progress', count: result }));
             self.postMessage({ id, ok: true, result: null });
@@ -256,6 +420,12 @@ self.onmessage = async (event) => {
             // Each solve's start and end go to the page as progress, as `{ step, state, proven }`.
             const step = (key, state, proven) => self.postMessage({ id, type: 'progress', count: { step: key, state, proven } });
             try {
+                const input = JSON.parse(payload);
+                if (input.electricity) {
+                    const result=await electricalPlan(pkg,input,step);
+                    self.postMessage({id,ok:true,result});
+                    return;
+                }
                 let top = null;
                 result = await exactPlanJson(pkg, payload, step, found => { top ||= found; });
                 if (top) {
@@ -265,10 +435,17 @@ self.onmessage = async (event) => {
                 }
             } catch (error) {
                 fallbackReason = error && error.message ? error.message : String(error);
-                // The backup planner doesn't know the player's roster, so a roster plan stops here.
-                if (JSON.parse(payload).aniimo?.startsWith('roster')) {
+                // The backup planner doesn't know the player's roster or their Planting and
+                // Crafting picks, so a plan with either stops here rather than drop them.
+                const input = JSON.parse(payload);
+                if (input.electricity) {
+                    result=JSON.stringify({success:false,error:fallbackReason});
+                } else if (input.aniimo?.startsWith('roster')) {
                     console.warn('Exact planner failed on a roster:', error);
                     result = JSON.stringify({ success: false, error: `No plan found with these Aniimo: ${fallbackReason}.` });
+                } else if (input.commitments?.length) {
+                    console.warn('Exact planner failed with Planting and Crafting picks:', error);
+                    result = JSON.stringify({ success: false, error: `No plan fits your Planting and Crafting picks (${fallbackReason}). Try fewer plots or a smaller amount a day, or check you have the facilities and levels they need.` });
                 } else {
                     step('backup', 'start');
                     console.warn('Exact planner failed; using the backup planner instead:', error);

@@ -3,8 +3,10 @@
 //! where worked out by hand, earns exactly what the arithmetic in the comments says.
 
 use aniimax::data::{load_all_data, load_aniimo_requirements};
-use aniimax::exact::{check_plan, net_rates, solve_exact, to_production_plan, ExactPlan, Goal, LevelUp, PACE_UNIT};
-use aniimax::models::{AniimoSetup, FacilityCounts, ModuleLevels, ProductionItem};
+use aniimax::exact::{
+    busy_making, check_plan, commitment_status, net_rates, solve_exact, to_production_plan, ExactPlan, Goal, LevelUp, PACE_UNIT,
+};
+use aniimax::models::{AniimoSetup, Commitment, CommitmentKind, FacilityCounts, ModuleLevels, ProductionItem};
 use aniimax::optimizer::find_production_plan;
 use std::path::Path;
 use std::time::Duration;
@@ -160,13 +162,13 @@ fn solve_level_up(items: &[ProductionItem], counts: &FacilityCounts, level_up: &
     let fastest = solve_exact(items, "coins", counts, &modules, Goal::LevelUp(level_up), None, None).expect("level-up plan");
     assert!(fastest.proven_optimal && fastest.objective > 0.0);
     let pace = fastest.objective;
-    let plan = solve_exact(items, "coins", counts, &modules, Goal::EarnWhileLevelingUp(level_up, pace), None, None)
+    let plan = solve_exact(items, "coins", counts, &modules, Goal::EarnWhileLevelingUp(level_up, pace, &[]), None, None)
         .expect("earning plan");
     assert!(plan.proven_optimal);
     assert!(plan.pace.unwrap() >= pace * (1.0 - 2e-4), "pace {:?} below {pace}", plan.pace);
     check_plan(&plan, items, "coins", counts, &modules, Some(level_up)).expect("plan passes its re-check");
     // Then spare Bench and Kiln time, without giving up pace or coins.
-    let stocked = solve_exact(items, "coins", counts, &modules, Goal::StockUp(level_up, pace, plan.rate_per_second), None, None)
+    let stocked = solve_exact(items, "coins", counts, &modules, Goal::StockUp(level_up, pace, plan.rate_per_second, &[]), None, None)
         .expect("stocked plan");
     assert!(stocked.proven_optimal);
     assert!(stocked.rate_per_second >= plan.rate_per_second * (1.0 - 2e-3));
@@ -342,6 +344,86 @@ fn exact_season_points_are_a_priority() {
     assert!(kept >= most.rate_per_second * (1.0 - 1.01e-4), "kept {kept} of {} points a second", most.rate_per_second);
 }
 
+/// Every item plus Magical Wonder Night's.
+fn load_items_with_wonder_night() -> Option<Vec<ProductionItem>> {
+    let mut items = load_items()?;
+    let text = std::fs::read_to_string("data/magical_wonder_night.csv").expect("season data");
+    let mut season = aniimax::data::parse_season(&text).expect("season parses");
+    aniimax::models::apply_watering(&mut season);
+    items.extend(season);
+    Some(items)
+}
+
+// Magic Pumpkin and Memory Lanternfruit are Adequate, so they grow only under a Sunlamp: without
+// one the plan can't touch them, and with one it grows them (8 a batch at 61 coins, seeds paid in
+// Weird Jelly Beans, beating lavender, the other Adequate crop at that level).
+#[test]
+fn test_exact_wonder_night_crops_need_a_sunlamp() {
+    let Some(items) = load_items_with_wonder_night() else { return };
+    let modules = ModuleLevels::default();
+    let season_crop = |plan: &ExactPlan| plan.recipe_rates.keys().any(|n| n.starts_with("magic_pumpkin") || n.starts_with("memory_lanternfruit"));
+    let without = solve_and_check(&items, &FacilityCounts::only(&[("Farmland", 4, 5)]), &modules);
+    assert!(!season_crop(&without), "grew a season crop with no Sunlamp: {:?}", without.recipe_rates);
+    let with = solve_and_check(&items, &FacilityCounts::only(&[("Farmland", 4, 5), ("Sunlamp", 1, 1)]), &modules);
+    assert!(season_crop(&with), "no season crop under the Sunlamp: {:?}", with.recipe_rates);
+    assert!(with.rate_per_second > without.rate_per_second);
+}
+
+// During a season, a level-up plan keeps the soonest level-up's pace and puts what that leaves
+// over into the season's points before the coin solve, which keeps them: the plan still levels up
+// as soon, and makes the season's items even where they pay too little for a coin plan to bother.
+// That's Magical Wonder Night at RV 15, where going for coins at the level-up's pace grew none;
+// here every season item sells for 1 coin, so a coin plan never makes one.
+#[test]
+fn test_exact_level_up_makes_season_points_at_its_pace() {
+    let Some(mut items) = load_items_with_wonder_night() else { return };
+    items.iter_mut().filter(|i| i.season.is_some()).for_each(|i| i.sell_value = 1.0);
+    let counts = FacilityCounts::only(&[
+        ("Farmland", 8, 5),
+        ("Sunlamp", 1, 1),
+        ("Woodland", 3, 2),
+        ("Mine", 2, 2),
+        ("Woodworking Bench", 1, 1),
+        ("Chimney Kiln", 1, 1),
+        ("Crafting Table", 1, 4),
+        ("Simmering Pot", 1, 3),
+        ("Well", 2, 2),
+    ]);
+    let modules = ModuleLevels::default();
+    let points = aniimax::models::SEASON_POINTS;
+    let cost = level_up(&[("coins", 69000.0), ("rough_lumber", 290.0), ("coarse_sifted_ore", 360.0)], &[]);
+    let fastest = solve_exact(&items, "coins", &counts, &modules, Goal::LevelUp(&cost), None, None).unwrap();
+    assert!(fastest.proven_optimal && fastest.objective > 0.0);
+    let pace = fastest.objective;
+
+    // Coins alone at that pace, as before: no season items.
+    let coins_only = solve_exact(&items, "coins", &counts, &modules, Goal::EarnWhileLevelingUp(&cost, pace, &[]), None, None).unwrap();
+    assert!(aniimax::exact::target_rate(&coins_only, &items, points) < 1e-12, "{:?}", coins_only.recipe_rates);
+
+    let most = solve_exact(&items, "coins", &counts, &modules, Goal::MostWhileLevelingUp(&cost, pace, points), None, None).unwrap();
+    assert!(most.proven_optimal);
+    assert!(most.pace.unwrap() >= pace * (1.0 - 2e-4), "pace {:?} below {pace}", most.pace);
+    check_plan(&most, &items, "coins", &counts, &modules, Some(&cost)).expect("points plan passes its re-check");
+    let most_points = aniimax::exact::target_rate(&most, &items, points);
+    assert!((most.objective - most_points).abs() < 1e-9, "objective {} is not its points {most_points}", most.objective);
+    assert!(most_points > 0.0, "no season points at the level-up's pace: {:?}", most.recipe_rates);
+
+    let floors = vec![(points.to_string(), most_points)];
+    let plan = solve_exact(&items, "coins", &counts, &modules, Goal::EarnWhileLevelingUp(&cost, pace, &floors), None, None).unwrap();
+    assert!(plan.proven_optimal);
+    assert!(plan.pace.unwrap() >= pace * (1.0 - 2e-4), "pace {:?} below {pace}", plan.pace);
+    check_plan(&plan, &items, "coins", &counts, &modules, Some(&cost)).expect("plan passes its re-check");
+    let kept = aniimax::exact::target_rate(&plan, &items, points);
+    assert!(kept >= most_points * (1.0 - 1.01e-4), "kept {kept} of {most_points} points a second");
+    assert!(plan.recipe_rates.keys().any(|n| n.starts_with("magic_pumpkin") || n.starts_with("memory_lanternfruit")), "{:?}", plan.recipe_rates);
+
+    // Spare Bench and Kiln time still goes to the level-up, keeping the points too.
+    let stocked =
+        solve_exact(&items, "coins", &counts, &modules, Goal::StockUp(&cost, pace, plan.rate_per_second, &floors), None, None).unwrap();
+    check_plan(&stocked, &items, "coins", &counts, &modules, Some(&cost)).expect("stocked plan passes its re-check");
+    assert!(aniimax::exact::target_rate(&stocked, &items, points) >= most_points * (1.0 - 1.01e-4));
+}
+
 // A goal counts each item from its first batch, so what makes a priority is split by item with
 // its wait; the rates still add up to the priority's own rate, for a byproduct and for points.
 #[test]
@@ -513,4 +595,160 @@ fn crew_residents_take_a_whole_aniimo() {
     assert_eq!(sandcastles(&one, &items), 1);
     let (two, items) = solve_with_crew(&counts, crew_of(&[(2, &[("Leisure", 2)])]));
     assert_eq!(sandcastles(&two, &items), 2);
+}
+
+fn with_commitments(counts: FacilityCounts, commitments: &[(&str, f64, CommitmentKind)]) -> FacilityCounts {
+    let mut counts = counts;
+    counts.set_commitments(
+        commitments.iter().map(|&(item, amount, kind)| Commitment { item: item.to_string(), amount, kind }).collect(),
+    );
+    counts
+}
+
+/// Solves with commitments, proven and re-checked like [`solve_and_check`], without comparing to
+/// the heuristic planner (which doesn't know about commitments, so can beat a plan held to them).
+fn solve_committed(items: &[ProductionItem], counts: &FacilityCounts) -> ExactPlan {
+    let modules = ModuleLevels::default();
+    let plan = solve_exact(items, "coins", counts, &modules, Goal::Earn { floors: &[] }, Some(Duration::from_secs(60)), None)
+        .expect("exact plan");
+    assert!(plan.proven_optimal, "not proven optimal: {plan:?}");
+    let recomputed = check_plan(&plan, items, "coins", counts, &modules, None).expect("plan passes its re-check");
+    assert!((recomputed - plan.rate_per_second).abs() < 1e-6);
+    plan
+}
+
+// Six watered level-2 Farmland plots grow potato at 15/480 a plot (see
+// `exact_picks_the_best_crop_on_its_own`). Keeping two on wheat, which earns 5/180 a plot, leaves
+// the other four on potato.
+#[test]
+fn test_commitment_keeps_plots_on_a_crop() {
+    let Some(items) = load_items() else { return };
+    let counts = with_commitments(FacilityCounts::only(&[("Farmland", 6, 2)]), &[("wheat", 2.0, CommitmentKind::Units)]);
+    let plan = solve_committed(&items, &counts);
+    let expected = 2.0 * 5.0 / 180.0 + 4.0 * 15.0 / 480.0;
+    assert!((plan.rate_per_second - expected).abs() < 1e-9, "got {}, expected {expected}", plan.rate_per_second);
+    assert_eq!(plan.units.get("wheat"), Some(&2));
+    assert_eq!(plan.units.get("potato"), Some(&4));
+    assert!((busy_making(&plan, &items, "wheat") - 2.0).abs() < 1e-9);
+}
+
+// At level 3, rice (18 at 10 each less 12 seed, every 1800s watered) earns far more than milled
+// wheat, so a level-1 Carousel Mill sits idle. Keep two plots on wheat and milling it is the best
+// use of it: 50 wheat (worth 50) make a wheatmeal worth 70.
+#[test]
+fn test_commitment_makes_the_most_of_what_it_grows() {
+    let Some(items) = load_items() else { return };
+    let base = FacilityCounts::only(&[("Farmland", 6, 3), ("Carousel Mill", 1, 1)]);
+    let free = solve_committed(&items, &base);
+    assert_eq!(free.units.get("wheat"), None);
+    assert_eq!(free.units.get("wheatmeal"), None);
+
+    let counts = with_commitments(base, &[("wheat", 2.0, CommitmentKind::Units)]);
+    let plan = solve_committed(&items, &counts);
+    let expected = 4.0 * 168.0 / 1800.0 + 2.0 * 5.0 / 180.0 / 50.0 * 70.0;
+    assert!((plan.rate_per_second - expected).abs() < 1e-9, "got {}, expected {expected}", plan.rate_per_second);
+    assert_eq!(plan.units.get("wheatmeal"), Some(&1));
+    assert!(plan.sold.get("wheat").is_none_or(|&s| s < 1e-9), "wheat sold raw: {:?}", plan.sold);
+}
+
+// Ten wheatmeal a day set aside takes 500 wheat a day, so one of three plots goes to wheat. What
+// that plot grows beyond the 500 is milled and sold; the ten kept earn nothing.
+#[test]
+fn test_commitment_sets_an_amount_aside() {
+    let Some(items) = load_items() else { return };
+    let base = FacilityCounts::only(&[("Farmland", 3, 3), ("Carousel Mill", 1, 1)]);
+    let counts = with_commitments(base, &[("wheatmeal", 10.0, CommitmentKind::PerDay)]);
+    let plan = solve_committed(&items, &counts);
+    let spare_wheat = 5.0 / 180.0 - 500.0 / PACE_UNIT;
+    let expected = 2.0 * 168.0 / 1800.0 + spare_wheat / 50.0 * 70.0;
+    assert!((plan.rate_per_second - expected).abs() < 1e-9, "got {}, expected {expected}", plan.rate_per_second);
+    assert_eq!(plan.units.get("wheat"), Some(&1));
+    let made: f64 = plan.recipe_rates.get("wheatmeal").copied().unwrap_or(0.0);
+    let sold = plan.sold.get("wheatmeal").copied().unwrap_or(0.0);
+    assert!((made - sold - 10.0 / PACE_UNIT).abs() < 1e-9, "made {made}/s, sold {sold}/s");
+    let shown = to_production_plan(&plan, &items, "coins", &counts);
+    let row = shown.coin_items.iter().find(|s| s.item_name.as_deref() == Some("wheatmeal")).expect("wheatmeal row");
+    assert_eq!(row.reason, "10 a day set aside for you; the rest sells directly");
+}
+
+// A commitment nothing owned can make (Strawberry Jam needs a Simmering Pot) is left out: the plan
+// is the one without it, and its status says why.
+#[test]
+fn test_commitment_out_of_reach_is_left_out() {
+    let Some(items) = load_items() else { return };
+    let counts = with_commitments(
+        FacilityCounts::only(&[("Farmland", 6, 2)]),
+        &[("strawberry_jam", 5.0, CommitmentKind::PerDay), ("strawberry", 2.0, CommitmentKind::Units)],
+    );
+    let plan = solve_committed(&items, &counts);
+    assert!((plan.rate_per_second - 6.0 * 15.0 / 480.0).abs() < 1e-9, "got {}", plan.rate_per_second);
+    let status = commitment_status(&items, &counts, &ModuleLevels::default());
+    assert_eq!(status.len(), 2);
+    assert!(status.iter().all(|s| !s.possible), "{status:?}");
+    assert_eq!(status[0].facility.as_deref(), Some("Simmering Pot"));
+    assert_eq!(status[1].facility.as_deref(), Some("Farmland"));
+}
+
+// Commitments hold for a level-up too: wheat plots kept busy stay busy while the plan races for
+// the level-up's coins.
+#[test]
+fn test_commitment_holds_while_leveling_up() {
+    let Some(items) = load_items() else { return };
+    let counts = with_commitments(FacilityCounts::only(&[("Farmland", 6, 2)]), &[("wheat", 3.0, CommitmentKind::Units)]);
+    let level_up = level_up(&[("coins", 1000.0)], &[]);
+    let modules = ModuleLevels::default();
+    let plan = solve_exact(&items, "coins", &counts, &modules, Goal::LevelUp(&level_up), Some(Duration::from_secs(60)), None)
+        .expect("level-up plan");
+    assert!(busy_making(&plan, &items, "wheat") >= 3.0 - 1e-9);
+    // Three plots each of wheat and potato: 3 x 5/180 + 3 x 15/480 coins a second.
+    let rate = 3.0 * 5.0 / 180.0 + 3.0 * 15.0 / 480.0;
+    let pace = plan.pace.expect("pace");
+    assert!((pace - rate * PACE_UNIT / 1000.0).abs() < 1e-6 * pace, "pace {pace}");
+}
+
+// Lavender is Adequate, so it grows only under a Sunlamp: a pick of it with no Sunlamp is left
+// out, instead of making every plan infeasible.
+#[test]
+fn test_commitment_needs_its_environment_building() {
+    let Some(items) = load_items() else { return };
+    let modules = ModuleLevels::default();
+    let picks = [("lavender", 2.0, CommitmentKind::Units)];
+    let status = |sunlamps: u32| {
+        let counts = with_commitments(FacilityCounts::only(&[("Farmland", 6, 5), ("Sunlamp", sunlamps, 1)]), &picks);
+        commitment_status(&items, &counts, &modules)[0].possible
+    };
+    assert!(!status(0), "no Sunlamp");
+    assert!(status(1));
+}
+
+// Season crops kept busy take their seeds out of the day's season budget: six plots each of
+// Moondew Radish and Waxing Moon Pepper all day take more than 1600 a day, so both picks are scaled
+// down alike to what the budget pays for, instead of no plan fitting.
+#[test]
+fn test_commitment_season_crops_keep_to_the_seed_budget() {
+    let Some(mut items) = load_items_with_season() else { return };
+    let modules = ModuleLevels::default();
+    let picks = [("moondew_radish", 6.0, CommitmentKind::Units), ("waxing_moon_pepper", 6.0, CommitmentKind::Units)];
+    let counts = with_commitments(FacilityCounts::only(&[("Farmland", 12, 5)]), &picks);
+    assert!(commitment_status(&items, &counts, &modules).iter().all(|s| s.possible && s.held == 6.0), "no budget set");
+
+    for item in items.iter_mut() {
+        if let Some(season) = item.season.as_mut() {
+            season.currency_per_day = Some(1600.0);
+        }
+    }
+    let held = commitment_status(&items, &counts, &modules);
+    let radish = items.iter().find(|i| i.name == "moondew_radish").unwrap();
+    let all_day = 12.0 * 4.0 * PACE_UNIT / radish.production_time;
+    assert!(all_day > 1600.0);
+    for s in &held {
+        assert!(s.possible);
+        assert!((s.held - 6.0 * 1600.0 / all_day).abs() < 1e-3, "held {}", s.held);
+    }
+    let plan = solve_exact(&items, "coins", &counts, &modules, Goal::Earn { floors: &[] }, Some(Duration::from_secs(60)), None)
+        .expect("a plan within the seed budget");
+    check_plan(&plan, &items, "coins", &counts, &modules, None).expect("plan passes its re-check");
+    for s in &held {
+        assert!(busy_making(&plan, &items, &s.commitment.item) >= s.held - 1e-6);
+    }
 }

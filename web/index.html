@@ -57,6 +57,17 @@
                     </details>
                 </div>
 
+                <details class="explain" id="electric-editor">
+                    <summary>Electricity (E-mode)</summary>
+                    <label><input id="electric-on" type="checkbox"> Enable electrical production</label>
+                    <div id="electric-controls" hidden>
+                        <p class="hint">Place equipment by its upper-left tile on the homeland map. Unlisted machines use Aniimo. Auto compares production plans. Advanced mode uses the RV selected under Fill from RV level. At RV14 you may place one generator and upgrade its Power Module to level 2 (800 W rated). Levels 1, 3 and 4 are rated 600, 1,000 and 1,200 W. Lightning requirements and output scaling outside level 4, level 5 capacity, consumer classifications and electrical recipe times use community data. Recipes missing electrical times use qualified-worker timing.</p>
+                        <div id="electric-rows"></div>
+                        <select aria-label="Equipment to place" id="electric-kind"></select>
+                        <button type="button" id="electric-add">Place equipment</button>
+                        <p id="electric-preview" role="status"></p>
+                    </div>
+                </details>
                 <div id="advanced-config">
                     <h3>Facilities</h3>
                     <p class="hint">Set the count and level for each facility you have.</p>
@@ -77,7 +88,7 @@
 
                     <div class="modules-grid">
                         <div class="module-card">
-                            <h4>Ecological Module <span class="info-icon" data-tooltip="Lv.1: Quick Wheat&#10;Lv.2: Quick Bamboo&#10;Lv.3: Quick Potato&#10;Lv.4: Quick Lemon&#10;Lv.5: Quick Rice&#10;Lv.6: Quick Maple Syrup&#10;Lv.7: Quick Strawberry&#10;Lv.8: Quick Coconut">?</span></h4>
+                            <h4>Ecological Module <span class="info-icon" data-tooltip="Lv.1: Quick Wheat&#10;Lv.2: Quick Bamboo&#10;Lv.3: Quick Potato&#10;Lv.4: Quick Lemon&#10;Lv.5: Quick Rice&#10;Lv.6: Quick Maple Syrup&#10;Lv.7: Quick Strawberry&#10;Lv.8: Quick Coconut&#10;Lv.9: Quick Agave">?</span></h4>
                             <div class="input-field">
                                 <label for="ecological-module-level">Level</label>
                                 <input type="number" id="ecological-module-level" value="0" min="0" max="10">
@@ -93,7 +104,7 @@
                         </div>
 
                         <div class="module-card">
-                            <h4>Resource Detector <span class="info-icon" data-tooltip="Lv.1: Quick Well Water&#10;Lv.2: Quick Sea Salt&#10;Lv.3: Quick Aromathyst&#10;Lv.4: Quick Fresh Water&#10;Lv.5: Quick Wool&#10;Lv.6: Quick Deep Rock Spring Water&#10;Lv.7: Quick Natural Mineral Spring Water&#10;Lv.8: Quick Scales">?</span></h4>
+                            <h4>Resource Detector <span class="info-icon" data-tooltip="Lv.1: Quick Well Water&#10;Lv.2: Quick Sea Salt&#10;Lv.3: Quick Aromathyst&#10;Lv.4: Quick Fresh Water&#10;Lv.5: Quick Wool&#10;Lv.6: Quick Deep Rock Spring Water&#10;Lv.7: Quick Natural Mineral Spring Water&#10;Lv.8: Quick Scales&#10;Lv.9: Quick Pearl&#10;Lv.10: Quick Snowmelt Cold Spring">?</span></h4>
                             <div class="input-field">
                                 <label for="resource-detector-level">Level</label>
                                 <input type="number" id="resource-detector-level" value="0" min="0" max="10">
@@ -101,7 +112,7 @@
                         </div>
 
                         <div class="module-card">
-                            <h4>Crafting Module <span class="info-icon" data-tooltip="Lv.1: Premium River-Washed Stones&#10;Lv.2: Premium Rose Freshener&#10;Lv.3: Advanced Lemon Incense&#10;Lv.4: Advanced Wind Chime&#10;Lv.5: Premium Soap&#10;Lv.6: Advanced Gemstone Dust&#10;Lv.7: Premium Mixed Perfume">?</span></h4>
+                            <h4>Crafting Module <span class="info-icon" data-tooltip="Lv.1: Premium River-Washed Stones&#10;Lv.2: Premium Rose Freshener&#10;Lv.3: Advanced Lemon Incense&#10;Lv.4: Advanced Wind Chime&#10;Lv.5: Premium Soap&#10;Lv.6: Advanced Gemstone Dust&#10;Lv.7: Premium Mixed Perfume&#10;Lv.8: Premium Quicksilver Springstone">?</span></h4>
                             <div class="input-field">
                                 <label for="crafting-module-level">Level</label>
                                 <input type="number" id="crafting-module-level" value="0" min="0" max="10">
@@ -139,16 +150,42 @@
                     </div>
                 </div>
 
+                <div class="commitments" id="commitments-section">
+                    <h3>Planting and Crafting <span class="skip-count" id="commit-count"></span></h3>
+                    <p class="hint">What you want made whether or not it's the best use of your homeland. The plan keeps to it and makes the best of everything else, including what to do with what you plant.</p>
+                    <p class="assume-title">Plant</p>
+                    <p class="hint small">Plots kept on a crop, or units of another gathering facility. What they grow is sold or made into something else, whichever earns more.</p>
+                    <div class="commit-list" id="plant-list"></div>
+                    <div class="skip-add">
+                        <input type="text" id="plant-input" list="plant-options" placeholder="Search crops and gathering" autocomplete="off" aria-label="Crop to plant">
+                        <button type="button" id="plant-add-btn" class="skip-add-btn">Add</button>
+                    </div>
+                    <datalist id="plant-options"></datalist>
+                    <p class="assume-title">Craft</p>
+                    <p class="hint small">Made every day and set aside for you, so it isn't sold. The plan grows and makes whatever goes into it.</p>
+                    <div class="commit-list" id="craft-list"></div>
+                    <div class="skip-add">
+                        <input type="text" id="craft-input" list="craft-options" placeholder="Search recipes" autocomplete="off" aria-label="Item to craft">
+                        <button type="button" id="craft-add-btn" class="skip-add-btn">Add</button>
+                    </div>
+                    <datalist id="craft-options"></datalist>
+                    <ul class="commit-warnings" id="commit-warnings" hidden></ul>
+                </div>
+
                 <div class="season" id="season-section" hidden>
                     <label class="priority-switch season-switch">
                         <input type="checkbox" role="switch" id="season-on">
                         <span class="switch-track" aria-hidden="true"></span>
-                        <span class="season-title">Harvest Moon Festival</span>
+                        <span class="season-title" id="season-title">Seasonal event</span>
                     </label>
                     <div id="season-config" hidden>
-                        <p class="hint">A seasonal event with its own currency, Moonray Wheat, which buys the season's seeds. Keeping enough wheat on hand is up to you; plans show how much their seeds use. Season items also earn Harvest Moon Points, which you can rank under Priorities.</p>
+                        <div class="input-field" id="season-event-row">
+                            <label for="season-event">Event</label>
+                            <select id="season-event"></select>
+                        </div>
+                        <p class="hint" id="season-hint"></p>
                         <div class="input-field">
-                            <label for="season-currency-per-day">Moonray Wheat you can spend on seeds a day</label>
+                            <label for="season-currency-per-day" id="season-currency-label"></label>
                             <input type="number" id="season-currency-per-day" min="0" placeholder="No limit">
                         </div>
                         <p class="assume-title">Recipe Notes</p>
@@ -184,6 +221,7 @@
             <section class="results-section" id="results-section" style="display: none;">
                 <div id="error-message" class="card error-message" style="display: none;"></div>
 
+                <p id="electric-result" role="status"></p>
                 <div id="results-content">
                     <div class="card aniimo-card" id="aniimo-card">
                         <div class="card-head">
@@ -240,6 +278,10 @@
                         <p class="plan-proof" id="plan-explored-hint"></p>
                         <p class="plan-unverified" id="plan-unverified" style="display: none;"></p>
                         <p class="plan-skipped" id="plan-skipped" style="display: none;"></p>
+                        <div class="plan-committed" id="plan-committed" style="display: none;">
+                            <p class="plan-committed-title">Your Planting and Crafting picks</p>
+                            <ul id="plan-committed-list"></ul>
+                        </div>
                     </div>
 
                     <div class="card production-steps" id="improve-card" style="display: none;">
@@ -273,6 +315,47 @@
                         <div id="facility-plan-container" class="facilities-container"></div>
                     </div>
 
+                    <details class="card" id="placement-panel" hidden>
+                        <summary>Automatic electricity planning</summary>
+                        <p class="hint">Compare the current plan with electricity on the Homeland map. Existing buildings stay in place. Only equipment you list as owned is available.</p>
+                        <div class="input-row">
+                            <label>Owned, unplaced equipment <select id="spare-kind"><option>Crackle Generator</option><option>Crackle Power Pole</option></select></label>
+                            <label>Generator level <input id="spare-level" type="number" min="1" max="5" value="1"></label>
+                            <label>Lightning level (assumed team) <input id="spare-lightning" type="number" min="1" max="4" value="3"></label>
+                            <button type="button" id="spare-add">Add owned unit</button>
+                        </div>
+                        <div id="spare-list"></div>
+                        <details id="physical-editor"><summary>Homeland positions</summary>
+                            <p class="hint">Start from the calculated layout and enter your building positions. An environment group moves together. Saving fixes these positions for electrical planning.</p>
+                            <button type="button" id="map-load">Edit positions</button>
+                            <button type="button" id="map-generated">Use generated layout</button>
+                            <div id="map-fields" hidden>
+                                <select id="map-unit" aria-label="Building position"></select>
+                                <label>X <input id="map-x" type="number" step=".25"></label>
+                                <label>Y <input id="map-y" type="number" step=".25"></label>
+                                <button type="button" id="map-move">Set position</button>
+                                <button type="button" id="map-rotate">Rotate</button>
+                                <label>Reserved width <input id="blocked-w" type="number" min=".25" step=".25" value="1"></label>
+                                <label>Height <input id="blocked-h" type="number" min=".25" step=".25" value="1"></label>
+                                <button type="button" id="map-block">Reserve area at X, Y</button>
+                                <div id="map-blocks"></div>
+                                <button type="button" id="map-save">Save my layout</button>
+                            </div>
+                        </details>
+                        <div class="input-row">
+                            <label><input type="checkbox" id="search-relocate"> Allow moving unlocked production machines into electrical coverage</label>
+                            <label>Search seconds <input id="search-seconds" type="number" min="1" max="600" value="360"></label>
+                            <label>Maximum production solves <input id="search-count" type="number" min="1" max="32" value="12"></label>
+                        </div>
+                        <button type="button" id="electric-improve">Improve with Electricity</button>
+                        <button type="button" id="electric-best">Best Plan — Electricity Allowed</button>
+                        <button type="button" id="electric-stop" hidden>Stop search</button>
+                        <p id="placement-status" role="status"></p>
+                        <div id="placement-preview"></div>
+                        <button type="button" id="placement-apply" hidden>Apply complete recommendation</button>
+                        <button type="button" id="placement-dismiss" hidden>Discard preview</button>
+                        <button type="button" id="placement-undo" hidden>Undo applied recommendation</button>
+                    </details>
                     <div class="card production-steps" id="layout-card" style="display: none;">
                         <h2>Homeland Layout</h2>
                         <p class="hint" id="layout-summary"></p>
@@ -284,9 +367,11 @@
                             <span class="layout-toggles">
                                 <label class="layout-whole"><input type="checkbox" id="layout-whole"> Show the whole homeland</label>
                                 <label class="layout-whole"><input type="checkbox" id="layout-sim-on" checked> Simulate</label>
+                                <label class="layout-whole"><input type="checkbox" id="layout-recipes"> Show recipe</label>
                             </span>
                             <span class="layout-sim" id="layout-sim" hidden><span id="layout-clock">0h 00m</span><button type="button" class="toggle-button small" id="layout-replay">Replay</button></span>
                         </div>
+                        <p class="hint layout-zoom-hint">Hold Ctrl and scroll over the layout to zoom. Drag to move around while zoomed; double-click to zoom back out.</p>
                         <div class="layout-diagram" id="layout-diagram"></div>
                     </div>
 
@@ -335,7 +420,7 @@
                                             <th>Amount</th>
                                             <th id="product-breakdown-rate-header">Profit</th>
                                             <th>Worth <span class="th-unit">Home Coins</span></th>
-                                            <th id="product-breakdown-points-header" hidden>Harvest Moon Points</th>
+                                            <th id="product-breakdown-points-header" hidden>Season Points</th>
                                         </tr>
                                     </thead>
                                     <tbody id="product-breakdown-tbody"></tbody>
@@ -377,10 +462,13 @@
         <div class="modal-content wide">
             <div class="modal-header">
                 <h2>Facility Recipes</h2>
-                <button class="close-button" onclick="closeFacilities()">&times;</button>
+                <button class="close-button" aria-label="Close" onclick="closeFacilities()">&times;</button>
             </div>
             <div class="modal-body">
                 <p class="hint">Every recipe in the game data, grouped by facility. This is a reference table, not tied to your owned facility counts or levels.</p>
+                <label for="catalogue-search">Search recipes</label>
+                <input id="catalogue-search" type="search" placeholder="Search recipes">
+                <p id="catalogue-empty" hidden>No matching recipes.</p>
                 <p class="hint small" id="facilities-loading-hint">Loading recipe data...</p>
                 <div id="facilities-modal-container" class="facilities-container"></div>
             </div>
@@ -398,7 +486,7 @@
                 <h3>The Model</h3>
                 <p>Every plan is one mixed-integer program covering every recipe and facility at once, solved with <a href="https://highs.dev" target="_blank" rel="noopener">HiGHS</a>. Each recipe your facility levels and modules unlock, \(r\), gets a rate \(b_r\) (batches per second) and a whole number of units \(u_r\) set to it: plots for a crop, machines for a processed item.</p>
                 <div class="math-block">\[ \max \ \sum_i p_i \, s_i \;-\; \sum_r c_r \, b_r \]</div>
-                <p>where \(s_i\) is how much of item \(i\) is sold per second at price \(p_i\), and \(c_r\) is a crop's seed cost. During the Harvest Moon Festival, season crops' seeds cost Moonray Wheat instead, which plans take as unlimited. Subject to:</p>
+                <p>where \(s_i\) is how much of item \(i\) is sold per second at price \(p_i\), and \(c_r\) is a crop's seed cost. During a seasonal event, season crops' seeds cost the event's currency instead (Weird Jelly Beans during Magical Wonder Night), which plans take as unlimited. Subject to:</p>
                 <ul>
                     <li><strong>Whole units.</strong> \(b_r \, t_r \le u_r\), with \(u_r\) a whole number and \(t_r\) the time per batch. A unit runs one recipe and is left running.</li>
                     <li><strong>Item balance.</strong> Everything made covers what other recipes use plus what's sold. A quick variant makes the same item as the regular one.</li>
@@ -426,7 +514,10 @@
                 <p>Each tier takes 8 of the tier below (4 for the last), so the Bench and Kiln switch between tiers rather than running one recipe like other processors.</p>
 
                 <h3>Priorities</h3>
-                <p>The plan solves once per ticked priority, in your order. Each solve makes as much of its priority as it can while keeping at least what the earlier ones reached; a last solve then earns as many Home Coins as all of those leave room for. Aniimo EXP, Aniipods and, during the Harvest Moon Festival, Harvest Moon Points count as their own currencies, so the same model handles them like Home Coins.</p>
+                <p>The plan solves once per ticked priority, in your order. Each solve makes as much of its priority as it can while keeping at least what the earlier ones reached; a last solve then earns as many Home Coins as all of those leave room for. Aniimo EXP, Aniipods and, during a seasonal event, its points count as their own currencies, so the same model handles them like Home Coins.</p>
+
+                <h3>Planting and Crafting</h3>
+                <p>Plots you keep on a crop hold whatever the strategy: across every recipe \(r\) that makes the crop (its quick version and an uncovered plot count too), \(\sum_r b_r t_r \ge n\) for \(n\) plots, so they're always growing it and the plan has to do something with the harvest, selling it or making it into whatever earns most. A craft set aside for you comes out of its item's balance like a sale that earns nothing, \(\text{made} \ge \text{used} + \text{sold} + k/86400\) for \(k\) a day, so the plan grows and makes what goes into it. Every other solve, from the level-up pace to each priority, keeps both.</p>
 
                 <h3>Time to Reach a Goal</h3>
                 <p>Each product starts adding up once its first batch clears its ingredient chain (its lead time), then keeps its steady rate:</p>
@@ -461,6 +552,8 @@
                 <p><strong>Level up</strong> gets everything your next RV level costs as soon as possible: its Home Coins plus Wood Blocks and Mineral Sand, or from RV 7 a Woodworking Bench item and a Chimney Kiln item. Under "What you already have", enter what you've got; Wood Blocks, Mineral Sand and lower tiers count too, since the Bench and Kiln process them up. The plan still earns as many Home Coins as it can on the way. In Advanced you can pick which RV level to plan for.</p>
                 <p><strong>Priorities</strong> ranks what you want: Home Coins, Aniimo EXP (Growth items from the Dance Pad Polisher), Aniipods (the best tier your Aniipod Maker can reach, since a better one catches better), Wood Blocks and Mineral Sand. Switch on the ones you want and drag them into order; the plan makes as much of the first as it can, then as much of the next as that allows, and whatever's left goes to Home Coins. The rate card shows each one.</p>
 
+                <p><strong>Planting and Crafting</strong> (Advanced only) is for when you'd rather not run the best farm. Under Plant, add crops and how many plots to keep on each, such as a few plots of every crop or a season's seeds; the plan keeps them and works out the rest, including whether to sell what they grow or make it into something. Under Craft, add things you want made and how many a day; they're set aside for you instead of sold, and the plan grows what goes into them.</p>
+
                 <h3>3. Find the Best Plan</h3>
                 <p>Click "Find the best plan" to see how long the level-up takes (or your best rate) and what each facility should make. Set it up once and leave it running. Everything you enter is saved in your browser; "Clear saved values" resets it.</p>
 
@@ -474,7 +567,7 @@
                     <li><strong>Your Rates</strong>: with Priorities, what the plan makes of each priority in your order, then Home Coins from what's left, per second, minute, hour or day.</li>
                     <li><strong>Seeds to Plant</strong>: the seeds your Farmland and Woodland go through and what they cost, in total until the level-up with Level up, or at the chosen rate with Priorities.</li>
                     <li><strong>Profit by Product</strong>: with Level up, what each product earns per hour and in total until the level-up is ready.</li>
-                    <li><strong>What Each Facility Should Do</strong>: what to set each facility to, all running at once. Recipes tagged "unverified" haven't been checked in game yet.</li>
+                    <li><strong>What Each Facility Should Do</strong>: what to set each facility to, all running at once. Recipes tagged "unverified" haven't been checked in game yet, and "your pick" marks what you asked for under Planting and Crafting.</li>
                     <li><strong>Opportunities</strong>: changes within your reach (a recipe to unlock, an Aniimo level, and in Advanced mode a module or facility) ranked by how much they'd improve the plan.</li>
                     <li><strong>Homeland Layout</strong>: where to put each facility so the busiest are nearest the Storage Unit.</li>
                     <li><strong>Set a Goal</strong>: with Priorities, how long it takes to reach a target amount of Home Coins or any priority that's on, and what else you'll have by then.</li>
@@ -536,6 +629,6 @@
             }
         });
     </script>
-    <script type="module" src="app.js?v=rv14-rv20-facility-counts"></script>
+    <script type="module" src="app.js?v=magical-wonder-night"></script>
 </body>
 </html>

@@ -54,7 +54,7 @@ export function layOut(pieces, options = {}) {
     const areaOf = piece => membersOf(piece).reduce((sum, m) => sum + m.w * m.h, 0);
     const order = pieces
         .map((piece, i) => ({ i, density: weightOf(piece) / Math.max(areaOf(piece), EPSILON) }))
-        .sort((a, b) => b.density - a.density || areaOf(pieces[b.i]) - areaOf(pieces[a.i]))
+        .sort((a, b) => Number(!!pieces[b.i].fixed)-Number(!!pieces[a.i].fixed) || b.density - a.density || areaOf(pieces[b.i]) - areaOf(pieces[a.i]))
         .map(p => p.i);
 
     // Spots to try: the open cells' extent, or with none given, well past what everything needs.
@@ -200,7 +200,9 @@ export function layOut(pieces, options = {}) {
     const shapeOf = i => (pieces[i].cluster ? null : JSON.stringify(pieces[i].members.map(m => [m.x, m.y, m.w, m.h, !!m.sensitive])));
     for (const i of order) {
         const shape = shapeOf(i);
-        const spot = shape !== null && noRoom.has(shape) ? null : place(i);
+        const fixed=pieces[i].fixed;
+        const rect=fixed && {...pieces[i].members[0],x:fixed.x,y:fixed.y};
+        const spot = fixed ? (free(rect,i) ? {rects:[rect],cost:rect.weight*centerDistance(rect,0,0)} : null) : shape !== null && noRoom.has(shape) ? null : place(i);
         if (!spot) {
             if (shape !== null) noRoom.add(shape);
             unplaced.push(i);
@@ -213,7 +215,7 @@ export function layOut(pieces, options = {}) {
     for (let pass = 0; pass < passes; pass++) {
         let moved = false;
         for (const i of order) {
-            if (!placed.has(i)) continue;
+            if (pieces[i].fixed || !placed.has(i)) continue;
             vacate(i);
             const spot = place(i);
             if (spot && spot.cost < placed.get(i).cost - 1e-9) {
@@ -258,13 +260,32 @@ export function layOutHomeland(pieces, cells, storage = { w: 2, h: 2 }) {
     const candidates = [mid, ...byMid.slice(0, 4)]
         .map(p => ({ x: Math.round(p.x), y: Math.round(p.y) }))
         .filter((p, i, all) => all.findIndex(q => q.x === p.x && q.y === p.y) === i);
+    const fixed = pieces.filter(p=>p.fixed).map(p=>({...p.members[0],...p.fixed}));
+    const storageFits = at => {
+        const r={x:at.x-storage.w/2,y:at.y-storage.h/2,...storage};
+        return !fixed.some(node=>overlaps(node,r)) && cells.reduce((sum,c)=>sum+overlapArea(r,c),0)>=r.w*r.h-EPSILON;
+    };
+    if (fixed.length && !candidates.some(storageFits)) {
+        for (const cell of cells) {
+            let found=false;
+            for (let y=cell.y;!found && y<=cell.y+cell.h-storage.h;y+=STEP) {
+                for (let x=cell.x;x<=cell.x+cell.w-storage.w;x+=STEP) {
+                    const at={x:x+storage.w/2,y:y+storage.h/2};
+                    if (storageFits(at)) {candidates.push(at);found=true;break;}
+                }
+            }
+            if (found) break;
+        }
+    }
     let best = null;
     let tried = 0;
     for (const at of candidates) {
+        if (fixed.length && !storageFits(at)) continue;
         const storageRect = { x: at.x - storage.w / 2, y: at.y - storage.h / 2, w: storage.w, h: storage.h };
         if (cells.reduce((sum, c) => sum + overlapArea(storageRect, c), 0) < storage.w * storage.h - EPSILON) continue;
         const relative = cells.map(c => ({ x: c.x - at.x, y: c.y - at.y, w: c.w, h: c.h }));
-        const out = layOut(pieces, { storage, cells: relative });
+        const relativePieces=pieces.map(p=>p.fixed ? {...p,fixed:{x:p.fixed.x-at.x,y:p.fixed.y-at.y}} : p);
+        const out = layOut(relativePieces, { storage, cells: relative });
         tried += out.tried;
         const cost = out.pieces.reduce((sum, p) => sum + p.cost, 0);
         const better = !best || out.unplaced.length < best.out.unplaced.length
@@ -423,7 +444,7 @@ function centerDistance(m, x, y) {
     return Math.hypot(m.x + x + m.w / 2, m.y + y + m.h / 2);
 }
 
-function overlaps(a, b) {
+export function overlaps(a, b) {
     return a.x < b.x + b.w - EPSILON && b.x < a.x + a.w - EPSILON && a.y < b.y + b.h - EPSILON && b.y < a.y + a.h - EPSILON;
 }
 
