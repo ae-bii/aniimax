@@ -1,3 +1,5 @@
+import {comparePlans, keepsCommitments, validatePlacement, relocatedRooms} from './electrical-planner.js';
+import { watts, generator, pole, maxLevel, limit, gridPlan, overlaps, insideHomeland } from './electricity.js';
 // Aniimax Web Application
 
 import { currentLocale, sourceAttribute, translate } from './i18n.js';
@@ -5,9 +7,9 @@ import './math-translation.js';
 
 import {
     FACILITIES, FACILITY_CATEGORIES, FACILITY_CATEGORY_BY_NAME, FACILITY_FOOTPRINTS, HOMELAND_PLOTS, HOMELAND_PLOT_SIZE,
-    MAX_HOME_LEVEL, ANIIMO_MAX, simpleSetup,
-    LEVEL_UP_COSTS, LEVEL_UP_CHAINS, SPECIAL_RECIPES, SEASON, ANIIPOD_TIERS, PERSONALITY_PAIRS, personalityLetter, opposedPersonality,
-} from './facility-config.js?v=rv14-rv20-facility-counts';
+    MAX_HOME_LEVEL, ANIIMO_MAX, simpleSetup, FOOD_ENERGY,
+    LEVEL_UP_COSTS, LEVEL_UP_CHAINS, SPECIAL_RECIPES, SEASONS, seasonById, runningSeason, ANIIPOD_TIERS, PERSONALITY_PAIRS, personalityLetter, opposedPersonality,
+} from './facility-config.js?v=magical-wonder-night';
 import { allocateTurnFacilities, redistributeTurnFacilityRows } from './turn-jobs.js';
 import { createShareUrl, readShareHash, urlWithoutShare } from './share-config.js';
 
@@ -309,6 +311,7 @@ function attachFacilityTierHandlers() {
         } else if (e.target.classList.contains('tier-level')) {
             tier.level = numberOrDefault(e.target.value, 1);
         }
+        renderCommitmentWarnings();
         saveInputsToStorage();
     });
 
@@ -320,6 +323,7 @@ function attachFacilityTierHandlers() {
             const nextLevel = Math.min(10, Math.max(...tiers.map(t => t.level)) + 1);
             tiers.push({ count: 1, level: nextLevel });
             renderTierRows(name);
+            renderCommitmentWarnings();
             saveInputsToStorage();
             return;
         }
@@ -331,6 +335,7 @@ function attachFacilityTierHandlers() {
             const idx = parseInt(row.dataset.tierIndex, 10);
             facilityTiers[name].splice(idx, 1);
             renderTierRows(name);
+            renderCommitmentWarnings();
             saveInputsToStorage();
         }
     });
@@ -362,10 +367,10 @@ function getPersistedFieldIds() {
     return [
         'target-amount', 'current-amount',
         'strategy-level-up', 'strategy-priorities', 'level-up-target',
-        'mode-simple', 'mode-advanced', 'home-level',
+        'mode-simple', 'mode-advanced', 'home-level', 'fill-level',
         'ecological-module-level', 'kitchen-module-level',
         'resource-detector-level', 'crafting-module-level',
-        'rate-unit', 'season-on', 'layout-sim-on', 'season-currency-per-day',
+        'rate-unit', 'season-on', 'season-event', 'layout-sim-on', 'layout-recipes',
         'aniimo-best', 'aniimo-minimum', 'aniimo-custom'
     ];
 }
@@ -398,6 +403,18 @@ function migrateSavedConfig(data) {
     if (data['resource-detector-level'] === undefined && data['mineral-detector-level'] !== undefined) {
         data['resource-detector-level'] = data['mineral-detector-level'];
     }
+    // One budget field served every season before each got its own; it belongs to the season picked
+    // then, or to the Harvest Moon Festival from before there was a picker.
+    if (data.seasonBudgets === undefined && data['season-currency-per-day'] !== undefined) {
+        data.seasonBudgets = { [data['season-event'] || 'harvest_moon_festival']: data['season-currency-per-day'] };
+    }
+    if (data['season-event'] && data.historicalSeason !== data['season-event']) {
+        const selected = SEASONS.find(s => s.id === data['season-event']);
+        if (!selected || selected.over) {
+            data['season-event'] = runningSeason()?.id || '';
+            if (!runningSeason()) data['season-on'] = false;
+        }
+    }
     return data;
 }
 
@@ -421,12 +438,14 @@ function initFacilityTiers(data) {
 }
 
 function currentConfig() {
-    const data = { facilityTiers, levelUpStock, skippedRecipes: [...skippedRecipes], unlockedSpecial: [...unlockedSpecial], priorities: priorityOrder, aniimoLevels, roster };
+    const data = { electricalSpares, adoptedMap, electricEnabled: document.getElementById("electric-on").checked, electricNodes: electricalNodes, facilityTiers, levelUpStock, skippedRecipes: [...skippedRecipes], unlockedSpecial: [...unlockedSpecial], priorities: priorityOrder, aniimoLevels, roster, commitments, seasonBudgets };
     getPersistedFieldIds().forEach(id => {
         const el = document.getElementById(id);
         if (!el) return;
         data[id] = (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value;
     });
+    if (currentSeason()?.over) data.historicalSeason = currentSeason().id;
+    data.seasonPriorities = seasonPriorities;
     return data;
 }
 
@@ -439,7 +458,7 @@ function clearShareHash() {
 
 function saveInputsToStorage() {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(currentConfig()));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({...currentConfig(),placementUndo:undoPlacement}));
         const imported = clearShareHash();
         document.getElementById('share-config-status').textContent = imported
             ? 'Your changes are saved in this browser.' : '';
@@ -475,6 +494,18 @@ function loadInputsFromStorage(data) {
     if (data.levelUpStock && typeof data.levelUpStock === 'object') levelUpStock = { ...data.levelUpStock };
     if (Array.isArray(data.skippedRecipes)) skippedRecipes = new Set(data.skippedRecipes.filter(n => typeof n === 'string'));
     if (Array.isArray(data.unlockedSpecial)) unlockedSpecial = new Set(data.unlockedSpecial.filter(n => typeof n === 'string'));
+    loadCommitments(data.commitments);
+    if (data.seasonBudgets && typeof data.seasonBudgets === 'object') {
+        seasonBudgets = Object.fromEntries(Object.entries(data.seasonBudgets)
+            .filter(([id, value]) => SEASONS.some(s => s.id === id) && (typeof value === 'string' || typeof value === 'number'))
+            .map(([id, value]) => [id, String(value)]));
+    }
+    if (data.seasonPriorities) {
+        for (const {id} of SEASONS) {
+            const entry = data.seasonPriorities[id];
+            if (entry && Number.isInteger(entry.index) && typeof entry.on === 'boolean') seasonPriorities[id] = entry;
+        }
+    }
     if (Array.isArray(data.priorities)) {
         const saved = data.priorities.filter(p => PRIORITY_TARGETS.some(t => t.id === p?.target));
         const missing = PRIORITY_TARGETS.filter(t => !saved.some(p => p.target === t.id)).map(t => ({ target: t.id, on: false }));
@@ -546,6 +577,7 @@ async function initWasm() {
 
         document.getElementById('version').textContent = version;
         loadRecipeIndex();
+        if (document.getElementById('facilitiesModal').classList.contains('show')) window.showFacilities();
 
         console.log(`Aniimax v${version} loaded successfully`);
     } catch (error) {
@@ -620,6 +652,8 @@ function applyConfigMode() {
     if (!simple && !levelUpTargetChosen) followLevelUpTarget(selectedHomeLevel());
     document.getElementById('simple-config').style.display = simple ? 'block' : 'none';
     document.getElementById('advanced-config').style.display = simple ? 'none' : 'block';
+    document.getElementById('commitments-section').hidden = simple;
+    renderCommitmentWarnings();
     if (simple) renderSimpleSummary();
     renderStrategy();
 }
@@ -748,7 +782,7 @@ function improvementCandidates(base, setup) {
     const skipped = new Set(planContext?.skipped ?? skippedRecipes);
     const locked = [
         ...SPECIAL_RECIPES.map(r => ({ ...r, note: false })),
-        ...(base.season ? SEASON.recipeNotes.map(r => ({ ...r, note: true })) : []),
+        ...(base.season ? seasonById(base.season).recipeNotes.map(r => ({ ...r, note: true })) : []),
     ];
     for (const recipe of locked) {
         if (!base.exclude.includes(recipe.name) || skipped.has(recipe.name)) continue;
@@ -867,6 +901,10 @@ function rankImprovementsFor(setup) {
     }
     setStep('improve', 'start');
     const base = { ...lastPlanInput, ...aniimoInput(setup) };
+    if (lastPlan?.electrical) {
+        base.electric_units=lastPlan.electrical.electric_units;
+        base.generator_staff=lastPlan.electrical.generator_staff;
+    }
     const measure = rankMeasure();
     const candidates = improvementCandidates(base, setup);
     ranking = {
@@ -1060,12 +1098,22 @@ function tripsPerUnit(step) {
 
 // Whether a crop needs a growing environment: grown without one, a building's temperature
 // would change it. Crops that need none grow the same anywhere.
-const needsEnvironment = item => !!recipeIndex.find(r => r.name === item)?.environment;
-const takesTurns = step => step.status === 'producing' && !!recipeIndex.find(r => r.name === step.item_name)?.turns;
+const needsEnvironment = item => !!recipeFor(item)?.environment;
+const takesTurns = step => step.status === 'producing' && !!recipeFor(step.item_name)?.turns;
 
 // The plan as pieces for `layOut`: environment blocks, then one piece per other facility unit,
 // then whatever the player owns that the plan doesn't use.
 function homelandPieces(plan, input) {
+    const equipment=plan.electrical?.equipment || [];
+    const powerName=n=>n.facility+' / E'+n.number;
+    const counts={...input.facilities};
+    for (const node of equipment.filter(n=>n.demand)) {
+        counts[node.facility]=(counts[node.facility]||[]).map(t=>({...t}));
+        const tier=counts[node.facility].find(t=>t.level===node.level && t.count>0);
+        if (tier) tier.count--;
+        counts[powerName(node)]=[{count:1,level:node.level}];
+    }
+    input={...input,facilities:counts};
     const pieces = [];
     const placed = {};
     const count = (facility, n = 1) => { placed[facility] = (placed[facility] || 0) + n; };
@@ -1124,7 +1172,7 @@ function homelandPieces(plan, input) {
     // enough owned units to give each recipe its own. No facility names are special-cased here.
     const turnAllocations = allocateTurnFacilities(steps, facility => tierCount(input.facilities[facility]), takesTurns);
     turnAllocations.forEach((allocations, facility) => {
-        const footprint = FACILITY_FOOTPRINTS[facility];
+        const footprint = FACILITY_FOOTPRINTS[facility.split(" / E")[0]];
         if (!footprint) {
             unplaced.add(facility);
             return;
@@ -1146,7 +1194,7 @@ function homelandPieces(plan, input) {
             placedInBlocks[key] = (placedInBlocks[key] || 0) - taken;
             n -= taken;
         }
-        const footprint = FACILITY_FOOTPRINTS[step.facility];
+        const footprint = FACILITY_FOOTPRINTS[step.facility.split(" / E")[0]];
         if (!footprint) {
             if (n > 0) unplaced.add(step.facility);
             return;
@@ -1175,6 +1223,18 @@ function homelandPieces(plan, input) {
         const building = f.name in ENVIRONMENT_BUILDING_SIZES;
         for (let i = 0; i < extra; i++) pieces.push({ members: [{ x: 0, y: 0, w: footprint[0], h: footprint[1], weight: 0, facility: f.name, crop: null, building, mode: null }] });
     });
+    for (const n of [...equipment].sort((a,b)=>a.level-b.level)) {
+        const name=n.demand?powerName(n):n.facility;
+        const candidates=pieces.filter(p=>!p.fixed && p.members?.[0]?.facility===name && minTier(p.members[0])<=n.level);
+        let piece=candidates.sort((a,b)=>minTier(b.members[0])-minTier(a.members[0]))[0];
+        if (!piece) {
+            piece={members:[{facility:name,w:n.w,h:n.h,x:0,y:0,weight:0}]};
+            pieces.push(piece);
+        }
+        piece.members[0].w=n.w;piece.members[0].h=n.h;
+        piece.fixed={x:n.x,y:n.y};
+        piece.members[0].electrical=n;
+    }
     return { pieces, unplaced: [...unplaced] };
 }
 
@@ -1204,7 +1264,7 @@ function homelandPlots() {
 // The RV level the layout is for: the one given in Simple mode, else the lowest that allows
 // everything entered (see `homeLevelCovering`).
 function layoutHomeLevel() {
-    return isSimpleMode() ? selectedHomeLevel() : homeLevelCovering(lastPlanInput);
+    return lastPlanInput?.electricity?.rv ?? (isSimpleMode() ? selectedHomeLevel() : homeLevelCovering(lastPlanInput));
 }
 
 function attachLayoutHandlers() {
@@ -1215,14 +1275,101 @@ function attachLayoutHandlers() {
     document.getElementById('layout-sim-on').addEventListener('change', () => {
         if (lastLayout) drawLayout(lastLayout);
     });
+    document.getElementById('layout-recipes').addEventListener('change', () => {
+        if (lastLayout) drawLayout(lastLayout);
+    });
     document.getElementById('layout-replay').addEventListener('click', () => {
         if (layoutSim) resetLayoutSim(layoutSim);
+    });
+    attachLayoutZoom(document.getElementById('layout-diagram'));
+}
+
+// --- Layout zoom -----------------------------------------------------------------------
+// Ctrl + scroll (or a trackpad pinch, which browsers send as one) zooms the layout around the
+// pointer, from the drawn view up to `LAYOUT_MAX_ZOOM` times into it; zoomed in, dragging moves
+// around and a double-click goes back. It works on the SVG's viewBox, so everything stays sharp.
+const LAYOUT_MAX_ZOOM = 8;
+
+// The zoomed-in viewBox `[x, y, w, h]`, kept across redraws of the same view (the recipe or
+// simulation toggles), or null when not zoomed.
+let layoutZoom = null;
+
+const viewBoxOf = svg => svg.getAttribute('viewBox').split(' ').map(Number);
+
+// The drawn view the zoom works within, as `homelandSvg` set it.
+const layoutBaseOf = svg => svg.dataset.base.split(' ').map(Number);
+
+// Sets the layout's viewBox to `view`, kept within the drawn view; back to it when zoomed all the
+// way out.
+function setLayoutView(svg, [x, y, w, h]) {
+    const [bx, by, bw, bh] = layoutBaseOf(svg);
+    if (w >= bw - 1e-9) {
+        layoutZoom = null;
+        svg.setAttribute('viewBox', svg.dataset.base);
+    } else {
+        x = Math.min(Math.max(x, bx), bx + bw - w);
+        y = Math.min(Math.max(y, by), by + bh - h);
+        layoutZoom = { base: svg.dataset.base, view: [x, y, w, h] };
+        svg.setAttribute('viewBox', layoutZoom.view.join(' '));
+    }
+    svg.classList.toggle('zoomed', !!layoutZoom);
+}
+
+function attachLayoutZoom(diagram) {
+    diagram.addEventListener('wheel', (e) => {
+        const svg = diagram.querySelector('.layout-svg');
+        if (!e.ctrlKey || !svg) return;
+        // Keeps the browser from zooming the whole page instead.
+        e.preventDefault();
+        const [x, y, w, h] = viewBoxOf(svg);
+        const bw = layoutBaseOf(svg)[2];
+        const width = Math.min(Math.max(w * Math.exp(e.deltaY * 0.002), bw / LAYOUT_MAX_ZOOM), bw);
+        const scale = width / w;
+        // The point under the pointer stays put.
+        const at = new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+        setLayoutView(svg, [at.x - (at.x - x) * scale, at.y - (at.y - y) * scale, width, h * scale]);
+    }, { passive: false });
+
+    // A drag pans only once it has moved a few pixels, so a tap still shows a facility's details.
+    let drag = null;
+    diagram.addEventListener('pointerdown', (e) => {
+        const svg = diagram.querySelector('.layout-svg');
+        if (!svg || !layoutZoom || e.button !== 0) return;
+        drag = { svg, id: e.pointerId, x: e.clientX, y: e.clientY, view: viewBoxOf(svg), moving: false };
+    });
+    diagram.addEventListener('pointermove', (e) => {
+        if (!drag || e.pointerId !== drag.id) return;
+        const dx = e.clientX - drag.x;
+        const dy = e.clientY - drag.y;
+        if (!drag.moving && Math.hypot(dx, dy) < 4) return;
+        if (!drag.moving) {
+            drag.moving = true;
+            drag.svg.setPointerCapture(e.pointerId);
+            drag.svg.classList.add('panning');
+        }
+        const perPixel = 1 / drag.svg.getScreenCTM().a;
+        const [x, y, w, h] = drag.view;
+        setLayoutView(drag.svg, [x - dx * perPixel, y - dy * perPixel, w, h]);
+    });
+    const endDrag = () => {
+        drag?.svg.classList.remove('panning');
+        drag = null;
+    };
+    diagram.addEventListener('pointerup', endDrag);
+    diagram.addEventListener('pointercancel', endDrag);
+    diagram.addEventListener('dblclick', () => {
+        const svg = diagram.querySelector('.layout-svg');
+        if (svg && layoutZoom) setLayoutView(svg, layoutBaseOf(svg));
     });
 }
 
 function drawLayout(drawn) {
     const diagram = document.getElementById('layout-diagram');
     diagram.innerHTML = homelandSvg(drawn.layout, drawn.homeLevel);
+    // A redraw of the same view keeps its zoom; a new plan or the whole homeland starts over.
+    const svg = diagram.querySelector('.layout-svg');
+    if (layoutZoom && layoutZoom.base === svg.dataset.base) setLayoutView(svg, layoutZoom.view);
+    else layoutZoom = null;
     // With the simulation off, the layout is drawn on its own.
     const on = document.getElementById('layout-sim-on').checked;
     diagram.classList.toggle('no-sim', !on);
@@ -1238,6 +1385,7 @@ function renderHomelandLayout(plan) {
     }
     const runId = ++layoutRunId;
     lastLayout = null;
+    layoutZoom = null;
     stopLayoutSim();
     setStep('layout', 'start');
     card.style.display = 'block';
@@ -1248,9 +1396,8 @@ function renderHomelandLayout(plan) {
     const homeLevel = layoutHomeLevel();
     const cells = homelandPlots().filter(p => p.number <= homeLevel);
     if (layoutWorker) layoutWorker.terminate();
-    layoutWorker = new Worker(WORKER_URL.replace('worker.js', 'layout-worker.js'), { type: 'module' });
-    layoutWorker.onmessage = (event) => {
-        layoutWorker.terminate();
+    const present = (event) => {
+        layoutWorker?.terminate();
         layoutWorker = null;
         if (runId !== layoutRunId) return;
         const layout = event.data;
@@ -1263,7 +1410,7 @@ function renderHomelandLayout(plan) {
             const piece = pieces[i];
             return piece.cluster ? `${piece.buildings[0].facility} and its plots` : piece.members[0].facility;
         }))];
-        const notes = [
+        const notes = [savedMapNote,
             noRoom.length ? `No room found in RV ${homeLevel}'s plots for: ${noRoom.join(', ')}.` : '',
             unplaced.length ? `Not placed, size unknown: ${unplaced.join(', ')}.` : '',
         ].filter(Boolean).join(' ');
@@ -1274,6 +1421,17 @@ function renderHomelandLayout(plan) {
         drawLayout(lastLayout);
         setStep('layout', 'done');
     };
+    let savedMapNote='';
+    if (lastPlanInput.electricity && adoptedMap && adoptedMap.signature===mapSignature(lastPlanInput,homeLevel)) {
+        try {
+            present({data:bindPhysicalMap(adoptedMap,plan,lastPlanInput)});
+            return;
+        } catch(e) {
+            savedMapNote=e.message+' Showing a newly generated layout.';
+        }
+    }
+    layoutWorker = new Worker(WORKER_URL.replace('worker.js', 'layout-worker.js'), {type:'module'});
+    layoutWorker.onmessage = present;
     layoutWorker.onerror = (event) => {
         console.error('Homeland layout failed:', event.message || event);
         if (runId !== layoutRunId) return;
@@ -1291,6 +1449,23 @@ function stopLayout() {
     layoutWorker?.terminate();
     layoutWorker = null;
     lastLayout = null;
+}
+
+// A piece's name on the layout: the facility's initials, and with "Show recipe" on, what it makes
+// under them ("Quick Wool", "Gem"), shrunk to fit the piece's width. Several recipes taking turns
+// are listed together.
+function pieceLabel(m, showRecipes) {
+    const x = m.x + m.w / 2;
+    const y = m.y + m.h / 2;
+    const initials = Math.min(0.8, m.w / 3);
+    const recipe = showRecipes ? (m.jobs ? m.jobs.map(j => prettyItem(j.item)).join(', ') : m.crop ? prettyItem(m.crop) : '') : '';
+    if (!recipe) return `<text x="${x}" y="${y}" font-size="${initials}">${initialsOf(m.facility)}</text>`;
+    // A character is about 0.55 of the font size wide.
+    const size = Math.min(initials * 0.55, (m.w - 0.3) / (recipe.length * 0.55));
+    // The two lines centered together on the piece.
+    const half = (initials + 0.1 + size) / 2;
+    return `<text x="${x}" y="${(y - half + initials / 2).toFixed(3)}" font-size="${initials}">${initialsOf(m.facility)}</text>
+        <text class="layout-recipe" x="${x}" y="${(y + half - size / 2).toFixed(3)}" font-size="${size.toFixed(3)}">${recipe}</text>`;
 }
 
 // Whether the layout shows the whole homeland rather than just what's placed; the player's toggle.
@@ -1323,15 +1498,20 @@ function homelandSvg(layout, homeLevel) {
     for (let x = minX; x <= maxX; x++) lines.push(`<line x1="${x}" y1="${minY}" x2="${x}" y2="${maxY}" />`);
     for (let y = minY; y <= maxY; y++) lines.push(`<line x1="${minX}" y1="${y}" x2="${maxX}" y2="${y}" />`);
     const maxTrips = Math.max(...layout.pieces.flatMap(p => p.members.map(m => m.weight || 0)), 1e-9);
+    const showRecipes = document.getElementById('layout-recipes').checked;
     const shapes = layout.pieces.flatMap(p => p.members).map(m => {
         const color = layoutColor(m);
         const away = Math.hypot(m.x + m.w / 2 - (layout.storage.x + layout.storage.w / 2), m.y + m.h / 2 - (layout.storage.y + layout.storage.h / 2));
-        const tip = tipAttrs(m.facility, {
-            detail: m.jobs ? m.jobs.map(j => prettyItem(j.item)).join(', ') : m.crop ? prettyItem(m.crop) : m.building && m.mode ? m.mode : 'Idle',
+        const electrical=m.electrical;
+        const mode=electrical && (electrical.grid ? 'Grid '+electrical.grid : 'Aniimo');
+        const tip = tipAttrs(mode ? m.facility+' · '+mode : m.facility, {
+            detail: electrical?.facility===generator ? electrical.supply.toFixed(0)+' W supplied' : electrical?.facility===pole ? 'Power relay' : m.jobs ? m.jobs.map(j => prettyItem(j.item)).join(', ') : m.crop ? prettyItem(m.crop) : m.building && m.mode ? m.mode : 'Idle',
             stats: m.weight > 0 ? `${formatRate(m.weight)} trips/hour · ${away.toFixed(1)} tiles from storage` : '',
             color,
         });
-        const label = Math.min(m.w, m.h) >= 1.5 ? `<text x="${m.x + m.w / 2}" y="${m.y + m.h / 2}" font-size="${Math.min(0.8, m.w / 3)}">${initialsOf(m.facility)}</text>` : '';
+        const infrastructure=electrical?.facility===generator || electrical?.facility===pole;
+        const label = infrastructure ? `<text x="${m.x+m.w/2}" y="${m.y+m.h/2}" text-anchor="middle" dominant-baseline="central" font-size=".85">${electrical.facility===generator?"G":"P"}</text>`
+            : Math.min(m.w, m.h) >= 1.5 ? pieceLabel(m, showRecipes) : '';
         // Busier pieces are filled more solidly; idle ones are an outline.
         const fill = m.building ? 0.9 : m.weight > 0 ? 0.35 + 0.55 * Math.sqrt(m.weight / maxTrips) : 0.08;
         if (m.building) {
@@ -1342,6 +1522,11 @@ function homelandSvg(layout, homeLevel) {
         }
         return `<g class="layout-piece" ${tip}><rect x="${m.x + 0.04}" y="${m.y + 0.04}" width="${m.w - 0.08}" height="${m.h - 0.08}" rx="0.2"
             fill="${color}" fill-opacity="${fill.toFixed(2)}" stroke="${color}" stroke-width="0.06" />${label}</g>`;
+    }).join('');
+    const powerCoverage=placed.filter(m=>m.electrical?.radius).map(m=>{
+        const {radius,grid}=m.electrical;
+        const color=`hsl(${(174+73*grid)%360} 65% 48%)`;
+        return `<rect x="${m.x+m.w/2-radius}" y="${m.y+m.h/2-radius}" width="${radius*2}" height="${radius*2}" fill="${color}" fill-opacity=".09" stroke="${color}" stroke-width=".12" stroke-dasharray=".5 .2"><title>Grid ${grid} electrical coverage</title></rect>`;
     }).join('');
     const coverageShapes = coverage.map(c => {
         const tint = ENVIRONMENT_MODE_COLORS[c.mode] || '#9aa0a8';
@@ -1362,12 +1547,14 @@ function homelandSvg(layout, homeLevel) {
     const rings = flowList.map(f => `<g class="layout-ring" transform="translate(${f.rx.toFixed(2)} ${f.ry.toFixed(2)})">
             <circle r="${f.ring.toFixed(2)}" class="ring-track" /><circle r="${f.ring.toFixed(2)}" class="ring-fill" pathLength="1" stroke-dasharray="0 1" transform="rotate(-90)" /></g>`).join('');
     const totalTrips = layout.pieces.flatMap(p => p.members).reduce((sum, m) => sum + (m.weight || 0), 0);
-    return `<svg class="layout-svg" viewBox="${minX} ${minY} ${maxX - minX} ${maxY - minY}" role="img" aria-label="Homeland layout">
+    const view = `${minX} ${minY} ${maxX - minX} ${maxY - minY}`;
+    return `<svg class="layout-svg" viewBox="${view}" data-base="${view}" role="img" aria-label="Homeland layout">
         <defs><pattern id="layout-locked" width="1" height="1" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
             <line x1="0" y1="0" x2="0" y2="1" class="layout-hatch" /></pattern></defs>
         <g class="env-grid">${lines.join('')}</g>
         <g class="layout-plots">${plotShapes}</g>
-        <g class="layout-coverage">${coverageShapes}</g>
+        ${(layout.blocked||[]).map(r=>`<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" fill="url(#layout-locked)" stroke="currentColor" stroke-width=".12"><title>Reserved area</title></rect>`).join('')}
+        <g class="layout-coverage">${coverageShapes}${powerCoverage}</g>
         ${shapes}
         <g class="layout-coverage-edges" pointer-events="none">${coverageEdges}</g>
         <g class="layout-rings" pointer-events="none">${rings}</g>
@@ -1420,7 +1607,7 @@ function layoutFlows(layout) {
 // What a recipe takes and gives, from the recipe list: ingredients with amounts, its item and
 // yield (a quick variant makes the regular item), and its byproduct.
 function recipeTerms(name) {
-    const r = recipeIndex.find(r => r.name === name);
+    const r = recipeFor(name);
     return {
         takes: (r?.ingredients || []).map((ingredient, i) => [ingredient, r.amounts?.[i] ?? 1]),
         makes: name.replace(/^quick_/, ''),
@@ -1636,12 +1823,18 @@ let progress = null;
 function startProgress(input, runId) {
     const levelUp = !!input.level_up && planContext.levelUp && !planContext.ready && !planContext.unavailable;
     const priorities = input.priorities || [];
+    const seasonFirst = !!(input.level_up_strategy && input.season);
     // A level-up's solves (the soonest level-up, the most Home Coins at that pace, spare Bench
     // and Kiln time) are one step, and every plan's last is its final solve and the re-check
     // of it against every limit: the worker's steps map onto these (see `setStep`).
+    // During a season a level-up plan also makes the most of its points (see worker.js): after the
+    // pace when there's a level-up to plan, otherwise before the coins.
+    const season = seasonFirst ? [{ key: 'season', label: `Most ${seasonById(input.season).points}` }] : [];
     const steps = [
         ...priorities.map(target => ({ key: `priority:${target}`, label: `Most ${priorityLabel(target, planContext.aniipod)}` })),
-        { key: 'plan', label: levelUp ? 'Fastest Level-Up' : priorities.length ? "Home Coins with What's Left" : 'Most Home Coins' },
+        ...(levelUp ? [] : season),
+        { key: 'plan', label: levelUp ? 'Fastest Level-Up' : priorities.length || seasonFirst ? "Home Coins with What's Left" : 'Most Home Coins' },
+        ...(levelUp ? season : []),
         { key: 'layout', label: 'Homeland Layout' },
         { key: 'improve', label: 'Opportunities' },
         { key: 'minimum', label: 'Minimum Team Plan' },
@@ -1822,6 +2015,7 @@ function showSetupOnly() {
 // Plans again once the player stops changing the roster for a moment, not on every click.
 let rosterReplan = null;
 function rosterChanged(rerender = true) {
+    renderElectrical();
     saveInputsToStorage();
     if (rerender) renderRoster();
     clearTimeout(rosterReplan);
@@ -1839,6 +2033,10 @@ function attachRosterHandlers() {
             roster[i].count = Math.max(1, roster[i].count + by);
         } else if (remove) {
             roster.splice(Number(remove), 1);
+            for (const node of electricalNodes.filter(n=>n.facility===generator)) {
+                if (node.member===Number(remove)) node.member=-1;
+                else if (node.member>Number(remove)) node.member--;
+            }
         } else if (drop) {
             const [i, ability] = drop.split('|');
             delete roster[Number(i)].abilities[ability];
@@ -1854,6 +2052,7 @@ function attachRosterHandlers() {
                 else cards.set(key, { ...newRosterAniimo({ [g.ability]: g.level }, personalities), count: g.count });
             });
             roster = [...cards.values()];
+            for (const node of electricalNodes.filter(n=>n.facility===generator)) node.member=-1;
         } else {
             return;
         }
@@ -1886,6 +2085,10 @@ function attachRosterHandlers() {
 function renderRosterSummary(plan) {
     const busy = roster.map(() => 0);
     const where = roster.map(() => new Map());
+    for (const member of plan.electrical?.generator_staff || []) {
+        busy[member]++;
+        where[member].set(generator,(where[member].get(generator)||0)+1);
+    }
     (plan.coin_items || []).forEach(step => {
         if (step.crew == null || step.status !== 'producing' || !roster[step.crew]) return;
         busy[step.crew] += RESIDENT_FACILITIES.has(step.facility) ? step.facility_count : (step.busy_units ?? step.facility_count);
@@ -1902,7 +2105,7 @@ function renderRosterSummary(plan) {
     const jobs = new Map();
     (plan.coin_items || []).forEach(step => {
         if (step.status !== 'producing' || !(step.facility === 'Farmland' || step.facility === 'Woodland')) return;
-        (recipeIndex.find(r => r.name === step.item_name)?.jobs || []).forEach(([job, ability, level]) => {
+        (recipeFor(step.item_name)?.jobs || []).forEach(([job, ability, level]) => {
             jobs.set(`${job}|${ability}|${level}|${step.facility}`, { job, ability, level, facility: step.facility });
         });
     });
@@ -1938,53 +2141,114 @@ function renderRosterSummary(plan) {
 }
 
 // --- Season ----------------------------------------------------------------------------
-// The Harvest Moon Festival (see `SEASON`): on the page from RV 10, or always in Advanced mode,
-// where there's no RV level to go by. While it's on, plans may use the season's recipes, bar Recipe
-// Notes the player hasn't unlocked, and say how much Moonray Wheat their seeds use. An event that
-// has ended (`SEASON.over`) is off the page altogether, so nothing can turn it on.
+// The limited-time season picked in the selector (see `SEASONS`): on the page from its RV level, or
+// always in Advanced mode, where there's no RV level to go by. While it's on, plans may use the
+// season's recipes, bar Recipe Notes the player hasn't unlocked, and say how much of the season's
+// currency their seeds use.
+function currentSeason() {
+    return seasonById(document.getElementById('season-event').value);
+}
 
-// The Moonray Wheat a day the player can spend on seeds, or `null` when blank (no limit).
+const seasonPriorities = {};
+// The daily currency budget typed for each season, by season id, as typed (blank for no limit).
+// Kept apart so one event's budget is never read as another's: 500 Moonray Wheat isn't 500 Weird
+// Jelly Beans.
+let seasonBudgets = {};
+
+// The picked season's currency a day the player can spend on seeds, or `null` when blank (no limit).
 function seasonCurrencyPerDay() {
-    const value = document.getElementById('season-currency-per-day').value.trim();
+    if (!seasonActive()) return null;
+    const value = String(seasonBudgets[currentSeason()?.id] ?? '').trim();
     return value !== '' && Number(value) >= 0 ? Number(value) : null;
 }
 
 function seasonAvailable() {
-    if (SEASON.over) return false;
-    return !isSimpleMode() || selectedHomeLevel() >= SEASON.minHomeLevel;
+    const season = currentSeason();
+    if (!season) return false;
+    return !isSimpleMode() || selectedHomeLevel() >= season.minHomeLevel;
 }
 
 function seasonActive() {
     return seasonAvailable() && document.getElementById('season-on').checked;
 }
 
+// The id of the season plans may use, or `null` while it's off (see `JsPlanInput::season`).
+function activeSeasonId() {
+    return seasonActive() ? currentSeason().id : null;
+}
+
+// The season the plans on screen were worked out with, for naming their currency and points even
+// if the selector has moved on since (see `planContext`).
+function planSeason() {
+    return seasonById(planContext?.season);
+}
+
 function renderSeason() {
+    const season = currentSeason();
     document.getElementById('season-section').hidden = !seasonAvailable();
     document.getElementById('season-config').hidden = !seasonActive();
-    document.getElementById('season-notes').innerHTML = SEASON.recipeNotes.map(r => `
+    if (!season) return;
+    // A saved pick that has since ended left the selector blank; show the season it fell back to.
+    const select = document.getElementById('season-event');
+    if (select.value !== season.id) select.value = season.id;
+    document.getElementById('season-hint').textContent = season.hint;
+    document.getElementById('season-currency-label').textContent = season.budgetLabel;
+    const budget = document.getElementById('season-currency-per-day');
+    const typed = String(seasonBudgets[season.id] ?? '');
+    if (budget.value !== typed) budget.value = typed;
+    document.getElementById('season-notes').innerHTML = season.recipeNotes.map(r => `
         <label class="special-option">
             <input type="checkbox" data-special="${r.name}"${unlockedSpecial.has(r.name) ? ' checked' : ''}>
             <span>${prettyItem(r.name)}</span>
         </label>`).join('');
 }
 
+function initSeasonSelect() {
+    const select = document.getElementById('season-event');
+    select.innerHTML = SEASONS.map(s => `<option value="${s.id}">${s.name}</option>`).join('');
+    select.value = runningSeason()?.id ?? SEASONS[0]?.id ?? '';
+}
+
 function attachSeasonHandlers() {
-    document.getElementById('season-on').addEventListener('change', renderStrategy);
+    let previous = currentSeason().id;
+    function refresh() {
+        if (lastPlanInput || progress) clearPlanResults();
+        renderStrategy();
+    }
+    document.getElementById('season-on').addEventListener('change', refresh);
+    document.getElementById('season-event').addEventListener('change', () => {
+        const index = priorityOrder.findIndex(p => p.target === 'season_points');
+        const [points] = priorityOrder.splice(index, 1);
+        seasonPriorities[previous] = { index, on: points.on };
+        previous = currentSeason().id;
+        const saved = seasonPriorities[previous];
+        priorityOrder.splice(saved?.index ?? priorityOrder.length, 0, { target: points.target, on: saved?.on ?? false });
+        refresh();
+        saveInputsToStorage();
+    });
+    document.getElementById('season-currency-per-day').addEventListener('input', (e) => {
+        const season = currentSeason();
+        if (!season) return;
+        seasonBudgets[season.id] = e.target.value;
+        if (lastPlanInput || progress) clearPlanResults();
+        saveInputsToStorage();
+    });
     document.getElementById('season-notes').addEventListener('change', (e) => {
         const name = e.target.dataset.special;
         if (!name) return;
         if (e.target.checked) unlockedSpecial.add(name); else unlockedSpecial.delete(name);
+        if (lastPlanInput || progress) clearPlanResults();
         saveInputsToStorage();
     });
 }
 
 // Every recipe plans may not use: the player's skips and any special recipe not unlocked.
 function excludedRecipes() {
-    const locked = [...SPECIAL_RECIPES, ...SEASON.recipeNotes].map(r => r.name).filter(name => !unlockedSpecial.has(name));
+    const locked = [...SPECIAL_RECIPES, ...(seasonActive() ? currentSeason().recipeNotes : [])].map(r => r.name).filter(name => !unlockedSpecial.has(name));
     // Going for Aniipods means the best tier only; the others would be cheaper but catch worse.
     const best = wantsAniipods() ? bestAniipod() : null;
     const lesser = best ? ANIIPOD_TIERS.filter(name => name !== best) : [];
-    return [...new Set([...skippedRecipes, ...locked, ...lesser])];
+    return [...new Set([...[...skippedRecipes].filter(name => availableRecipe(recipeFor(name))), ...locked, ...lesser])];
 }
 
 // --- Recipes to skip -------------------------------------------------------------------
@@ -2000,9 +2264,13 @@ function recipeLabel(recipe) {
     return `${translate(prettyItem(recipe.name))} (${translate(recipe.facility)})`;
 }
 
+function availableRecipe(recipe) {
+    return recipe && (!recipe.season || recipe.season === activeSeasonId());
+}
+
 function renderRecipeOptions() {
     document.getElementById('skip-options').innerHTML =
-        recipeIndex.map(r => `<option value="${escapeText(recipeLabel(r))}"></option>`).join('');
+        recipeIndex.filter(availableRecipe).map(r => `<option value="${escapeText(recipeLabel(r))}"></option>`).join('');
 }
 
 document.addEventListener('aniimax-language-change', () => {
@@ -2020,10 +2288,11 @@ document.addEventListener('aniimax-language-change', () => {
 async function loadRecipeIndex() {
     try {
         recipeIndex = JSON.parse(await callWorker('get_all_items'))
-            .map(r => ({ name: r.name, facility: r.facility, cost: r.cost || 0, seasonSeedCost: r.season_seed_cost || 0, environment: r.environment || null, jobs: r.jobs || [], ingredients: r.raw_materials || [], amounts: r.required_amount || [], yieldAmount: r.yield_amount || 1, byproduct: r.byproduct_item || null, byproductAmount: r.byproduct?.[1] || 0, turns: r.sell_currency === 'none' }))
+            .map(r => ({ name: r.name, facility: r.facility, cost: r.cost || 0, seasonSeedCost: r.season_seed_cost || 0, environment: r.environment || null, jobs: r.jobs || [], ingredients: r.raw_materials || [], amounts: r.required_amount || [], yieldAmount: r.yield_amount || 1, byproduct: r.byproduct_item || null, byproductAmount: r.byproduct?.[1] || 0, turns: r.sell_currency === 'none', season: r.season, level: r.facility_level || 1 }))
             .sort((a, b) => a.facility.localeCompare(b.facility) || a.name.localeCompare(b.name));
         renderRecipeOptions();
         renderSkippedRecipes();
+        renderCommitments();
     } catch (error) {
         console.warn('Could not load the recipe list:', error);
     }
@@ -2034,14 +2303,15 @@ function renderRecipeCount() {
     const parts = [];
     const on = [...unlockedSpecial].filter(name => SPECIAL_NAMES.has(name)).length;
     if (on) parts.push(`${on} on`);
-    if (skippedRecipes.size) parts.push(`${skippedRecipes.size} skipped`);
+    const skipped = [...skippedRecipes].filter(name => availableRecipe(recipeFor(name))).length;
+    if (skipped) parts.push(`${skipped} skipped`);
     document.getElementById('recipe-count').textContent = parts.length ? ` (${parts.join(', ')})` : '';
 }
 
 function renderSkippedRecipes() {
     renderRecipeCount();
-    const facilityOf = name => recipeIndex.find(r => r.name === name)?.facility;
-    document.getElementById('skip-chips').innerHTML = [...skippedRecipes]
+    const facilityOf = name => recipeFor(name)?.facility;
+    document.getElementById('skip-chips').innerHTML = [...skippedRecipes].filter(name => availableRecipe(recipeFor(name)))
         .sort((a, b) => prettyItem(a).localeCompare(prettyItem(b)))
         .map(name => {
             const facility = facilityOf(name);
@@ -2060,9 +2330,10 @@ function addSkipFromInput() {
     const input = document.getElementById('skip-input');
     const text = input.value.trim().toLowerCase();
     if (!text) return;
-    let match = recipeIndex.find(r => recipeLabel(r).toLowerCase() === text);
+    const options = recipeIndex.filter(availableRecipe);
+    let match = options.find(r => recipeLabel(r).toLowerCase() === text);
     if (!match) {
-        const partial = recipeIndex.filter(r => recipeLabel(r).toLowerCase().includes(text));
+        const partial = options.filter(r => recipeLabel(r).toLowerCase().includes(text));
         if (partial.length === 1) match = partial[0];
     }
     if (!match) {
@@ -2096,6 +2367,226 @@ function attachSkipHandlers() {
         setSkipped(name, true);
         runFindPlan();
     });
+}
+
+// --- Planting and Crafting -------------------------------------------------------------
+// What the player wants made whether or not it's the best use of their homeland (see
+// `JsPlanInput::commitments` in wasm.rs), in Advanced mode: plots kept on a crop (Plant, sent as
+// `units`), or an amount a day set aside for them (Craft, sent as `per_day`). The plan keeps to
+// both and makes the best of everything else. Saved with the other inputs.
+
+// `{ item, kind: 'plant' | 'craft', amount }`, in the order added.
+let commitments = [];
+
+// What a newly added row starts at: one plot, or ten a day.
+const NEW_COMMITMENT_AMOUNT = { plant: 1, craft: 10 };
+
+// Facilities whose units are plots.
+const PLOT_FACILITIES = new Set(['Farmland', 'Woodland']);
+
+const recipeFor = name => recipeIndex.find(r => r.name === name);
+
+// The item a recipe makes: a quick version makes the regular one (as `made_item` in exact.rs).
+function madeItem(name) {
+    const base = name?.startsWith('quick_') ? name.slice('quick_'.length) : null;
+    return base && recipeFor(base) ? base : name;
+}
+
+// What each list offers, one entry per item (a quick version makes the same thing): crops and
+// other gathering under Plant, anything with ingredients under Craft. A season's items only while
+// it's on.
+function commitmentOptions(kind) {
+    const names = new Set(recipeIndex.map(r => r.name));
+    return recipeIndex.filter(r => (kind === 'plant') === (r.ingredients.length === 0)
+        && !(r.name.startsWith('quick_') && names.has(r.name.slice('quick_'.length)))
+        && (!r.season || r.season === activeSeasonId()));
+}
+
+function renderCommitmentOptions() {
+    ['plant', 'craft'].forEach(kind => {
+        document.getElementById(`${kind}-options`).innerHTML = commitmentOptions(kind)
+            .map(r => `<option value="${escapeText(recipeLabel(r))}"></option>`).join('');
+    });
+}
+
+// The search lists name items in the page's language.
+document.addEventListener('aniimax-language-change', renderCommitmentOptions);
+
+// "plots", "plot", "units" or "a day", after a row's amount.
+function commitmentUnit(c) {
+    if (c.kind === 'craft') return 'a day';
+    const plots = PLOT_FACILITIES.has(recipeFor(c.item)?.facility);
+    return c.amount === 1 ? (plots ? 'plot' : 'unit') : (plots ? 'plots' : 'units');
+}
+
+// What the solve would trip over, said before it runs: a facility not owned or not upgraded far
+// enough, or more plots picked than owned. The plan still runs; the solver has the last word.
+function commitmentWarnings() {
+    if (isSimpleMode()) return [];
+    const warnings = [];
+    const picked = new Map();
+    commitments.forEach(c => {
+        const recipe = recipeFor(c.item);
+        if (!recipe || (recipe.season && recipe.season !== activeSeasonId())) return;
+        const tiers = facilityTiers[recipe.facility];
+        if (!tiers) return;
+        const item = prettyItem(c.item);
+        if (tierCount(tiers) === 0) {
+            warnings.push(`You have no ${recipe.facility} for ${item}.`);
+        } else if (tierCount(tiers.filter(t => t.level >= recipe.level)) === 0) {
+            warnings.push(`${item} needs ${recipe.facility} level ${recipe.level} or higher.`);
+        } else if (c.kind === 'plant') {
+            picked.set(recipe.facility, (picked.get(recipe.facility) || 0) + c.amount);
+        }
+    });
+    picked.forEach((n, facility) => {
+        const total = tierCount(facilityTiers[facility]);
+        if (n > total) warnings.push(`${facility}: ${n} picked, but you have ${total}.`);
+    });
+    return warnings;
+}
+
+function renderCommitmentWarnings() {
+    const list = document.getElementById('commit-warnings');
+    const warnings = commitmentWarnings();
+    list.hidden = warnings.length === 0;
+    list.innerHTML = warnings.map(w => `<li>${escapeText(w)}</li>`).join('');
+}
+
+function renderCommitments() {
+    ['plant', 'craft'].forEach(kind => {
+        document.getElementById(`${kind}-list`).innerHTML = commitments
+            .map((c, i) => ({ c, i }))
+            .filter(({ c }) => c.kind === kind && commitmentInSeason(c))
+            .map(({ c, i }) => {
+                const recipe = recipeFor(c.item);
+                const name = escapeText(prettyItem(c.item));
+                const step = kind === 'plant' ? '1' : 'any';
+                return `<div class="commit-row">
+                    <span class="commit-name">${name}${recipe ? ` <span class="skip-chip-facility">${escapeText(recipe.facility)}</span>` : ''}</span>
+                    <input type="number" min="${kind === 'plant' ? 1 : 0}" step="${step}" value="${c.amount}" data-commit="${i}" aria-label="${escapeText(`How many for ${prettyItem(c.item)}`)}">
+                    <span class="commit-unit" data-commit-unit="${i}">${commitmentUnit(c)}</span>
+                    <button type="button" data-uncommit="${i}" aria-label="${escapeText(`Remove ${prettyItem(c.item)}`)}" title="Remove">✕</button>
+                </div>`;
+            }).join('');
+    });
+    renderCommitmentOptions();
+    renderCommitmentWarnings();
+}
+
+// Adds what's typed in a list's search box: a full "Item (Facility)" pick, or a unique partial
+// match. An item already in the list just gets its amount box focused.
+function addCommitmentFromInput(kind) {
+    const input = document.getElementById(`${kind}-input`);
+    const text = input.value.trim().toLowerCase();
+    if (!text) return;
+    const options = commitmentOptions(kind);
+    // A full "Item (Facility)" pick, then the item's own name ("Tofu", not "Soy Sauce Tofu").
+    let match = options.find(r => recipeLabel(r).toLowerCase() === text)
+        || options.find(r => translate(prettyItem(r.name)).toLowerCase() === text);
+    if (!match) {
+        const partial = options.filter(r => recipeLabel(r).toLowerCase().includes(text));
+        if (partial.length === 1) match = partial[0];
+    }
+    if (!match) {
+        input.setCustomValidity(translate('Pick an item from the list.'));
+        input.reportValidity();
+        return;
+    }
+    input.setCustomValidity('');
+    input.value = '';
+    let index = commitments.findIndex(c => c.item === match.name && c.kind === kind);
+    if (index < 0) {
+        commitments.push({ item: match.name, kind, amount: NEW_COMMITMENT_AMOUNT[kind] });
+        index = commitments.length - 1;
+        renderCommitments();
+        saveInputsToStorage();
+    }
+    const amount = document.querySelector(`[data-commit="${index}"]`);
+    amount?.focus();
+    amount?.select();
+}
+
+function attachCommitmentHandlers() {
+    ['plant', 'craft'].forEach(kind => {
+        document.getElementById(`${kind}-add-btn`).addEventListener('click', () => addCommitmentFromInput(kind));
+        const input = document.getElementById(`${kind}-input`);
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                addCommitmentFromInput(kind);
+            }
+        });
+        input.addEventListener('input', () => input.setCustomValidity(''));
+    });
+    const section = document.getElementById('commitments-section');
+    section.addEventListener('input', (e) => {
+        const index = e.target.dataset?.commit;
+        if (index === undefined || !commitments[index]) return;
+        const c = commitments[index];
+        const value = Number(e.target.value);
+        if (e.target.value === '' || !Number.isFinite(value) || value < 0) return;
+        c.amount = c.kind === 'plant' ? Math.round(value) : value;
+        const unit = section.querySelector(`[data-commit-unit="${index}"]`);
+        if (unit) unit.textContent = commitmentUnit(c);
+        renderCommitmentWarnings();
+        saveInputsToStorage();
+    });
+    section.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && e.target.dataset?.commit !== undefined) runFindPlan();
+    });
+    section.addEventListener('click', (e) => {
+        const index = e.target.closest('[data-uncommit]')?.dataset.uncommit;
+        if (index === undefined) return;
+        commitments.splice(Number(index), 1);
+        renderCommitments();
+        saveInputsToStorage();
+    });
+}
+
+// The plan input's `commitments`: Advanced mode only, since Simple mode has no setup of its own.
+function commitmentInSeason(c) {
+    const recipe = recipeFor(c.item);
+    return availableRecipe(recipe);
+}
+
+function commitmentsInput() {
+    if (isSimpleMode()) return [];
+    return commitments
+        .filter(c => c.amount > 0 && commitmentInSeason(c))
+        .map(c => c.kind === 'plant' ? { item: c.item, units: Math.round(c.amount) } : { item: c.item, per_day: c.amount });
+}
+
+// Saved commitments, kept only where they still make sense.
+function loadCommitments(saved) {
+    if (!Array.isArray(saved)) return;
+    commitments = saved
+        .filter(c => c && typeof c.item === 'string' && (c.kind === 'plant' || c.kind === 'craft'))
+        .map(c => ({ item: c.item, kind: c.kind, amount: Math.max(0, Number(c.amount) || 0) }))
+        .map(c => ({ ...c, amount: c.kind === 'plant' ? Math.round(c.amount) : c.amount }));
+}
+
+// The plan's report on each pick (see `JsCommitmentReport` in wasm.rs), under the rate.
+function renderPlanCommitments(plan) {
+    const reports = plan.commitments || [];
+    document.getElementById('plan-committed').style.display = reports.length ? 'block' : 'none';
+    document.getElementById('plan-committed-list').innerHTML = reports.map(r => {
+        const name = escapeText(prettyItem(r.item));
+        let what;
+        if (!r.possible) {
+            what = "can't be made with what you have, so the plan leaves it out";
+        } else if (r.kind === 'units') {
+            what = `${formatNumber(r.amount)} ${commitmentUnit({ item: r.item, kind: 'plant', amount: r.amount })}`;
+            // Season crops the day's seed budget can't keep growing around the clock (see
+            // `CommitmentStatus::held` in exact.rs).
+            if (r.held != null && r.held < r.amount * (1 - 1e-3)) {
+                what = `${what} for about ${Math.round(100 * r.held / r.amount)}% of the day (your season seeds a day don't cover more)`;
+            }
+        } else {
+            what = `${formatNumber(r.amount)} a day, set aside`;
+        }
+        return `<li class="${r.possible ? '' : 'unmet'}"><span>${name}</span> · <span>${escapeText(what)}</span></li>`;
+    }).join('');
 }
 
 // --- Strategy ----------------------------------------------------------------------------
@@ -2189,6 +2680,7 @@ const ITEM_NAMES = {
     wood_block: 'Wood Blocks',
     mineral_sand: 'Mineral Sand',
     umbral_sweet_and_spicy_sauce: 'Umbral Sweet and Spicy Sauce',
+    honey_glazed_pumpkin_cup: 'Honey-Glazed Pumpkin Cup',
     coarse_sifted_ore: 'Coarse-Sifted Ore',
     river_washed_stones: 'River-Washed Stones',
     premium_river_washed_stones: 'Premium River-Washed Stones',
@@ -2210,7 +2702,8 @@ const PRIORITY_TARGETS = [
     { id: 'aniipods', label: 'Aniipods' },
     { id: 'Wood Blocks', label: 'Wood Blocks' },
     { id: 'Mineral Sand', label: 'Mineral Sand' },
-    { id: 'season_points', label: SEASON.points, season: true },
+    // The running season's points, named for whichever season is picked.
+    { id: 'season_points', get label() { return currentSeason()?.points ?? 'Season Points'; }, season: true },
 ];
 
 // Drawn arrows rather than the ↑/↓ characters, which some systems render as colored emoji.
@@ -2375,6 +2868,11 @@ function populateLevelUpTargets() {
 
 function renderStrategy() {
     renderSeason();
+    renderRecipeOptions();
+    renderSkippedRecipes();
+    // The season's items come and go from Planting and Crafting with it, and Fill changes what's
+    // owned.
+    renderCommitments();
     const levelUp = isLevelUpStrategy();
     document.getElementById('level-up-config').style.display = levelUp ? 'block' : 'none';
     document.getElementById('priorities-config').style.display = levelUp ? 'none' : 'block';
@@ -2390,7 +2888,11 @@ function renderStrategy() {
     const stockDetails = document.getElementById('level-up-stock');
     const unavailable = levelUpUnavailable();
     if (unavailable) {
-        costEl.innerHTML = `<p class="level-up-note">${unavailable} Plans will go for the most Home Coins.</p>`;
+        // During a season the plan still makes the most of its points first (see worker.js).
+        const fallback = seasonActive()
+            ? 'During the seasonal event, plans make the most of its points first, then the most Home Coins.'
+            : 'Plans will go for the most Home Coins.';
+        costEl.innerHTML = `<p class="level-up-note">${unavailable} ${fallback}</p>`;
         stockDetails.style.display = 'none';
         return;
     }
@@ -2543,7 +3045,7 @@ function renderSeedTable(plan) {
         .filter(s => (s.facility === 'Farmland' || s.facility === 'Woodland') && s.status === 'producing' && s.cycle_time > 0)
         .map(s => {
             const perSecond = (s.busy_units ?? s.facility_count) / s.cycle_time;
-            const recipe = recipeIndex.find(r => r.name === s.item_name);
+            const recipe = recipeFor(s.item_name);
             const cost = recipe?.cost || 0;
             // Whole seeds when counting to the level-up.
             const seeds = levelUp ? Math.ceil(perSecond * multiplier) : perSecond * multiplier;
@@ -2560,7 +3062,7 @@ function renderSeedTable(plan) {
     const totalWheat = rows.reduce((sum, r) => sum + r.wheat, 0);
     const totals = [
         totalCost > 0 ? `${amount(totalCost)} Home Coins` : '',
-        totalWheat > 0 ? `${amount(totalWheat)} ${SEASON.currency}` : '',
+        totalWheat > 0 ? `${amount(totalWheat)} ${planSeason().currency}` : '',
     ].filter(Boolean).join(' + ');
     card.style.display = 'block';
     const per = levelUp
@@ -2574,7 +3076,7 @@ function renderSeedTable(plan) {
                 <td>${prettyItem(r.name)}</td>
                 <td>${r.plots}</td>
                 <td>${amount(r.seeds)}</td>
-                <td>${r.wheat > 0 ? `${amount(r.wheat)} ${SEASON.currency}` : r.cost > 0 ? `${amount(r.cost)} Home Coins` : 'free'}</td>
+                <td>${r.wheat > 0 ? `${amount(r.wheat)} ${planSeason().currency}` : r.cost > 0 ? `${amount(r.cost)} Home Coins` : 'free'}</td>
             </tr>`).join('')}</tbody>
             ${rows.length > 1 && totals ? `<tfoot><tr><td colspan="3">Total</td><td>${totals}</td></tr></tfoot>` : ''}
         </table>`;
@@ -2614,6 +3116,456 @@ function renderProfitBreakdown(plan) {
 // Get plan-level input values from the form (facilities/modules/prioritize-byproducts, nothing
 // goal-related, since find_plan doesn't need a target). Currency is always coins: the full
 // release removed Bud Tickets, the only other sellable currency.
+let electricalNodes = [], electricalSpares=[], adoptedMap=null;
+function electricalRv() {
+    return isSimpleMode() ? selectedHomeLevel() : Number(document.getElementById('fill-level').value);
+}
+function electricalFacilities() {
+    return isSimpleMode() ? simpleSetup(selectedHomeLevel()).facilities : facilityTiers;
+}
+function electricalConfig() {
+    return document.getElementById('electric-on').checked && electricalRv() >= 12
+        ? { electricity: { nodes: structuredClone(electricalNodes), rv: electricalRv() } } : {};
+}
+function gridSummary(network) {
+    return network.grids.map((g,i) => `Grid ${i+1}: ${g.supply.toFixed(0)} W supplied / ${g.demand} W demand (${g.demand ? (100*g.efficiency).toFixed(1)+'%' : 'idle'})`).join(' · ');
+}
+function renderElectrical() {
+    const rv=electricalRv(), enabled=document.getElementById('electric-on');
+    enabled.disabled=rv<12;
+    const controls=document.getElementById('electric-controls');
+    controls.hidden=!enabled.checked || enabled.disabled;
+    if (controls.hidden) return;
+    const facilities=electricalFacilities();
+    const kinds=[generator,pole,...Object.keys(watts).filter(f=>tierCount(facilities[f])>0)];
+    const picker=document.getElementById('electric-kind'), previous=picker.value;
+    picker.replaceChildren(...kinds.map(k=>new Option(k,k)));
+    if (kinds.includes(previous)) picker.value=previous;
+    const rows=document.getElementById('electric-rows');
+    rows.replaceChildren();
+    electricalNodes.forEach((n,i)=>{
+        const row=document.createElement('div');
+        row.className='input-row';
+        row.append(document.createTextNode(n.facility+' '));
+        const field=(key,label,options)=>{
+            const el=document.createElement(options?'select':'input');
+            if (options) options.forEach(([value,text])=>el.add(new Option(text,value)));
+            else { el.type='number'; el.step='0.25'; el.style.width='5em'; }
+            el.value=n[key]; el.setAttribute('aria-label',label+' '+n.facility);
+            el.onchange=()=>{n[key]=key==='mode'?el.value:Number(el.value);renderElectrical();saveInputsToStorage();};
+            const wrapper=document.createElement('label');wrapper.append(label+' ',el);row.append(wrapper);
+        };
+        if (n.facility!==pole) {
+            const levels=n.facility===generator ? Array.from({length:maxLevel(rv)},(_,j)=>j+1) : [...new Set((facilities[n.facility]||[]).filter(t=>t.count).map(t=>t.level))];
+            field('level','Level',levels.map(l=>[l,l]));
+        }
+        if (n.facility===generator) {
+            field('mode','Generator',[['electric','Always staffed'],['auto','Auto staffing']]);
+            field('lightning','Lightning (Best / Minimum)', [0,1,2,3,4].map(l=>[l,l]));
+            field('member','Roster worker',[[-2,'Auto select'],[-1,'Unstaffed'],...roster.map((a,j)=>[j,a.name||'Aniimo '+(j+1)]).filter(([j])=>roster[j].abilities.Lightning)]);
+        } else if (n.facility!==pole) field('mode','Operation',[['electric','E-mode'],['manual','Aniimo'],['auto','Auto']]);
+        field('x','X');field('y','Y');
+        for (const [key,label] of [['positionLocked','Lock position'],['assignmentLocked','Lock assignment']]) {
+            if (key==='assignmentLocked' && n.facility===pole) continue;
+            const box=document.createElement('input');box.type='checkbox';box.checked=n[key]??(key==='positionLocked'||n.mode!=='auto');
+            box.onchange=()=>{n[key]=box.checked;saveInputsToStorage();};
+            const text=document.createElement('label');text.append(box,label);row.append(text);
+        }
+        const remove=document.createElement('button');remove.type='button';remove.textContent='Remove';
+        remove.onclick=()=>{electricalNodes.splice(i,1);renderElectrical();saveInputsToStorage();};
+        row.append(remove);rows.append(row);
+    });
+    const preview=document.getElementById('electric-preview');
+    try {
+        const net=gridPlan({...electricalConfig(),facilities,...aniimoInput(selectedAniimoSetup())},new Set());
+        preview.textContent=gridSummary(net)+(electricalNodes.some(n=>n.mode==='auto'||n.member===-2 && selectedSetupTab()==='custom')?' · Auto assignments appear after Calculate.':'');
+    } catch(e) {preview.textContent=e.message;}
+}
+function initElectrical(data) {
+    electricalSpares=(data?.electricalSpares||[]).filter(n=>n && [generator,pole].includes(n.facility));
+    adoptedMap=data?.adoptedMap||null;
+    electricalNodes=(Array.isArray(data?.electricNodes)?data.electricNodes:[]).filter(n=>n && (Object.hasOwn(watts,n.facility)||n.facility===generator||n.facility===pole)).map(n=>({...n,id:n.id||crypto.randomUUID()}));
+    document.getElementById('electric-on').checked=data?.electricEnabled===true;
+    document.getElementById('electric-add').onclick=()=>{
+        const facility=document.getElementById('electric-kind').value;
+        const level=facility===generator?maxLevel(electricalRv()):(electricalFacilities()[facility]?.find(t=>t.count)?.level||1);
+        electricalNodes.push({id:crypto.randomUUID(),facility,level,lightning:3,member:-2,mode:'electric',x:40+electricalNodes.length%5*6,y:45+Math.floor(electricalNodes.length/5)*6});
+        renderElectrical();saveInputsToStorage();
+    };
+    document.getElementById('electric-editor').ontoggle=renderElectrical;
+    document.addEventListener('change',e=>{
+        if (!e.target.closest('#electric-rows')) renderElectrical();
+        if (e.target.id==='electric-on') saveInputsToStorage();
+    });
+    renderElectrical();
+}
+
+const placeEl=id=>document.getElementById(id);
+let placementRun=null, recommendation=null, undoPlacement=null;
+
+function mapSignature(input,rv) {
+    return JSON.stringify([rv,Object.entries(input.facilities).sort(([a],[b])=>a.localeCompare(b))]);
+}
+
+function roomKey(piece,m) {
+    if(!piece.cluster) return '';
+    return JSON.stringify([piece.buildings.map(b=>[b.facility,b.mode,b.x,b.y]),m.zone??null]);
+}
+
+function minTier(m) {
+    return Math.max(1,...(m.jobs||[]).map(j=>recipeFor(j.item)?.facility_level||1),recipeFor(m.crop)?.facility_level||1);
+}
+
+function captureMap(layout,input,rv) {
+    if(layout.unplaced.length) throw Error('The proposed Homeland has unplaced buildings. Adjust the setup before searching.');
+    const rooms=[], levels=new Map();
+    const env=layout.pieces.flatMap(p=>p.members.filter(m=>m.building&&m.mode)).map(m=>({x:m.x+m.w/2-4.5,y:m.y+m.h/2-4.5,w:9,h:9}));
+    for(const [group,p] of layout.pieces.entries()) for(const m of p.members) {
+        const facility=m.electrical?.facility||m.facility;
+        if([generator,pole].includes(facility)) continue;
+        const entered=electricalNodes.find(n=>n.id===m.electrical?.id);
+        const id=entered?.id||crypto.randomUUID();
+        rooms.push({id,facility,x:m.x,y:m.y,w:m.w,h:m.h,room:roomKey(p,m),group:p.cluster?group:null,building:!!m.building,mode:m.mode||null,
+            exposed:env.some(e=>m.x<e.x+e.w && m.x+m.w>e.x && m.y<e.y+e.h && m.y+m.h>e.y),
+            busy:!!m.crop || !!m.jobs?.length,crop:m.crop,cycle:m.cycle,min:minTier(m),level:entered?.level,rotated:FACILITY_FOOTPRINTS[facility]?.[0]!==m.w});
+    }
+    for(const [name,tiers] of Object.entries(input.facilities)) levels.set(name,tiers.flatMap(t=>Array(t.count).fill(t.level)).sort((a,b)=>a-b));
+    for(const m of [...rooms].sort((a,b)=>Number(!!b.level)-Number(!!a.level)||b.min-a.min)) {
+        const pool=levels.get(m.facility);
+        if(!pool) continue;
+        const i=pool.findIndex(l=>m.level?m.level===l:l>=m.min);
+        if(i<0) throw Error('The layout cannot represent the owned tiers of '+m.facility);
+        m.level=pool.splice(i,1)[0];
+    }
+    if([...levels.values()].some(pool=>pool.length)) throw Error('The generated layout is missing owned machines.');
+    return {source:'generated',signature:mapSignature(input,rv),rooms,storage:layout.storage};
+}
+
+function checkPhysicalMap(map,rv) {
+    const rects=[map.storage,...map.rooms], ids=new Set();
+    for(const [i,r] of rects.entries()) {
+        if(!insideHomeland(r,rv) || rects.slice(0,i).some(other=>overlaps(r,other))) throw Error('Map footprints overlap or extend outside the open Homeland.');
+        const size=FACILITY_FOOTPRINTS[r.facility];
+        if(i && size && !((size[0]===r.w && size[1]===r.h)||(size[1]===r.w && size[0]===r.h))) throw Error('Saved footprint no longer matches the facility.');
+        if(i && (!Object.hasOwn(FACILITY_FOOTPRINTS,r.facility) || !r.id || ids.has(r.id))) throw Error('Missing or duplicate building identity.');
+        ids.add(r.id);
+    }
+    for(const [i,r] of (map.blocked||[]).entries()) {
+        if(!insideHomeland(r,rv) || rects.some(other=>overlaps(r,other)) || map.blocked.slice(0,i).some(other=>overlaps(r,other)))
+            throw Error('Reserved areas must be clear, inside the open Homeland, and separate.');
+    }
+    const fields=map.rooms.filter(r=>r.building && r.mode).map(r=>({group:r.group,x:r.x+r.w/2-4.5,y:r.y+r.h/2-4.5,w:9,h:9}));
+    if(fields.some((f,i)=>fields.slice(0,i).some(g=>f.group!==g.group && overlaps(f,g)))) throw Error('Independent environment coverage areas overlap.');
+    for(const r of map.rooms) {
+        if(r.group!=null && !r.building && fields.some(f=>f.group!==r.group && overlaps(f,r))) throw Error('A plot enters another environment group.');
+        r.exposed=fields.some(f=>overlaps(f,r));
+    }
+}
+
+function bindPhysicalMap(map,plan,input) {
+    const {pieces,unplaced}=homelandPieces(plan,input);
+    if(unplaced.length) throw Error('A required footprint is unknown.');
+    const pool=[...map.rooms], bound=[];
+    if(plan.electrical) {
+        const occupied=[map.storage,...map.rooms,...(map.blocked||[])];
+        for(const n of plan.electrical.equipment) {
+            if([generator,pole].includes(n.facility) && occupied.some(r=>overlaps(r,n))) throw Error('Electrical equipment overlaps the saved Homeland.');
+        }
+    }
+    const needs=pieces.flatMap(p=>p.members?p.members.map(m=>({m,p})):[...p.buildings,...p.plots].map(m=>({m,p})));
+    needs.sort((a,b)=>Number(!!b.m.electrical)-Number(!!a.m.electrical)||Number(!!b.m.sensitive)-Number(!!a.m.sensitive)||minTier(b.m)-minTier(a.m));
+    for(const {m,p} of needs) {
+        const node=m.electrical, name=node?.facility||m.facility;
+        if([generator,pole].includes(name)) {bound.push({...m,...p.fixed});continue;}
+        let index=-1;
+        for(let i=0;i<pool.length;i++) {
+            const slot=pool[i];
+            if(slot.facility!==name || (node && slot.id!==node.id) || slot.room!==roomKey(p,m) ||
+               (m.sensitive && slot.exposed) || (slot.level||1)<minTier(m)) continue;
+            if(index<0 || slot.level<pool[index].level) index=i;
+        }
+        if(index<0) throw Error('This production assignment does not fit the fixed Homeland map.');
+        if(node && (pool[index].x!==node.x || pool[index].y!==node.y || pool[index].w!==node.w || pool[index].h!==node.h))
+            throw Error('A configured machine moved since this map was saved.');
+        const slot=pool.splice(index,1)[0];
+        bound.push({...m,x:slot.x,y:slot.y,w:slot.w,h:slot.h});
+    }
+    if(pool.length) throw Error('Facility ownership has changed since this map was captured.');
+    checkPhysicalMap(map,electricalRv());
+    const storage=map.storage;
+    return {storage,blocked:map.blocked||[],storageAt:{x:storage.x+storage.w/2,y:storage.y+storage.h/2},pieces:bound.map(m=>({members:[m]})),unplaced:[]};
+}
+
+function placementSettings() {
+    return {electricEnabled:placeEl('electric-on').checked,electricNodes:structuredClone(electricalNodes),
+        electricalSpares:structuredClone(electricalSpares),adoptedMap:structuredClone(adoptedMap)};
+}
+function applySettings(s,undo) {
+    const config={...currentConfig(),...s};
+    localStorage.setItem(STORAGE_KEY,JSON.stringify({...config,placementUndo:undo}));
+    undoPlacement=undo;
+    electricalNodes=s.electricNodes;electricalSpares=s.electricalSpares;adoptedMap=s.adoptedMap;
+    placeEl('electric-on').checked=s.electricEnabled;
+    clearShareHash();renderElectrical();drawSpares();
+}
+function drawSpares() {
+    placeEl('spare-list').replaceChildren(...electricalSpares.map(n=>{
+        const button=document.createElement('button');button.type='button';
+        button.textContent='Remove '+n.facility+(n.facility===generator?' Lv'+n.level:'');
+        button.onclick=()=>{electricalSpares=electricalSpares.filter(s=>s.id!==n.id);saveInputsToStorage();drawSpares();discardPlacement();};
+        return button;
+    }));
+}
+function discardPlacement() {
+    if(placementRun) {placementRun.worker?.terminate();clearTimeout(placementRun.timer);placementRun=null;}
+    recommendation=null;
+    placeEl('placement-preview').replaceChildren();
+    for(const id of ['placement-apply','placement-dismiss','electric-stop']) placeEl(id).hidden=true;
+    placeEl('placement-status').textContent='';
+}
+
+function placementInput() {
+    const input={...getPlanInputValues(),...aniimoInput(selectedAniimoSetup())};
+    return input;
+}
+function planningStamp() {
+    return JSON.stringify([placementInput(),electricalNodes,electricalSpares,adoptedMap]);
+}
+
+function previewPlacement(run) {
+    const best=run.best, ref=run.ctx.reference;
+    if(!best) return;
+    const {plan,nodes,layout}=best;
+    const fmt=n=>Number(n.toPrecision(6)).toString();
+    const scores=plan.achieved.map(([name,v],i)=>[name.includes('/day')?name:name+'/s',fmt(ref.achieved[i][1]),fmt(v),fmt(v-ref.achieved[i][1])]);
+    const rates=new Set([...Object.keys(ref.batches_per_second),...Object.keys(plan.batches_per_second)]);
+    const recipes=[...rates].filter(n=>Math.abs((ref.batches_per_second[n]||0)-(plan.batches_per_second[n]||0))>1e-9)
+        .map(n=>[prettyItem(n),fmt((ref.batches_per_second[n]||0)*3600),fmt((plan.batches_per_second[n]||0)*3600),fmt(((plan.batches_per_second[n]||0)-(ref.batches_per_second[n]||0))*3600*(recipeFor(n)?.yield_amount||1))]);
+    const table=(headers,rows)=>'<div class="table-wrapper"><table><thead><tr>'+headers.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td>'+escapeText(String(v))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>';
+    const changes=plan.electrical.equipment.map(n=>{
+        const old=run.ctx.locks.find(x=>x.id===n.id)||run.map.rooms.find(x=>x.id===n.id);
+        return [n.facility+' #'+n.number,old && (old.x!==n.x||old.y!==n.y)?old.x+','+old.y+' → '+n.x+','+n.y:n.x+', '+n.y,
+            n.facility===generator?(n.member!=null?'Roster #'+(n.member+1):'Lightning '+n.lightning)+' · '+fmt(n.supply)+' W':n.facility===pole?'Pole':n.demand?'E-mode':'Aniimo',n.grid||'—'];
+    });
+    for(const old of run.ctx.locks.filter(n=>[generator,pole].includes(n.facility) && !nodes.some(v=>v.id===n.id))) changes.push([old.facility,old.x+', '+old.y,'Return to inventory','—']);
+    const workers=p=>(p.coin_items||[]).filter(r=>r.status==='producing' && (r.crew!=null || r.aniimo)).map(r=>[r.facility,r.item_name,r.crew!=null?'Roster #'+(r.crew+1):r.aniimo.ability+' '+r.aniimo.level,fmt(r.busy_units??r.facility_count)+' workers'].join(' · '));
+    const before=workers(ref),after=workers(plan);
+    placeEl('placement-preview').innerHTML=table(['Objective','Current','Proposed','Change'],scores)+
+        '<p>'+escapeText(gridSummary(plan.electrical))+'</p>'+table(['Equipment','Map tiles','Assignment','Grid'],changes)+
+        homelandSvg(layout,run.ctx.rv)+'<details><summary>Recipe and worker changes</summary>'+
+        table(['Recipe','Current batches/h','Proposed batches/h','Output change/h'],recipes)+
+        table(['Assignment change','Worker and facility'],[...before.filter(x=>!after.includes(x)).map(x=>['Released',x]),...after.filter(x=>!before.includes(x)).map(x=>['Assigned',x])])+'</details>';
+    placeEl('placement-dismiss').hidden=false;
+    recommendation={...best,stamp:run.stamp,map:best.map,ctx:run.ctx};
+}
+
+async function startPlacement(broader) {
+    discardPlacement();
+    const status=placeEl('placement-status');
+    try {
+        if(!lastPlan?.achieved || !lastLayout) throw Error('Calculate a plan and wait for its Homeland layout first.');
+        const input=placementInput(), rv=electricalRv();
+        const previous={...lastPlanInput,...aniimoInput(selectedAniimoSetup())};
+        if(JSON.stringify(input)!==JSON.stringify(previous)) throw Error('The production settings changed. Calculate the current plan first.');
+        if(rv<12) throw Error('Electricity unlocks at RV12.');
+        const locks=electricalNodes.map(n=>({...n,positionLocked:n.positionLocked??true,
+            assignmentLocked:(n.assignmentLocked??true) && n.mode!=='auto'}));
+        const inventory=[...locks.filter(n=>[generator,pole].includes(n.facility)),...electricalSpares];
+        if(!inventory.some(n=>n.facility===generator)) throw Error('Add an owned generator or enter a placed generator first.');
+        const seconds=Number(placeEl('search-seconds').value), evaluations=Number(placeEl('search-count').value);
+        if(!Number.isInteger(evaluations)||evaluations<1||evaluations>32||!Number.isFinite(seconds)||seconds<1||seconds>600) throw Error('Choose 1–600 seconds and 1–32 production solves.');
+        const start=performance.now();
+        const run={stamp:planningStamp(),best:null,worker:null};placementRun=run;
+        run.finish=reason=>{if(placementRun===run){discardPlacement();status.textContent=reason+' during map preparation. Current setup retained.';}};
+        placeEl('electric-stop').hidden=false;
+        run.timer=setTimeout(()=>run.finish('Time budget reached'),seconds*1000);
+        let map=adoptedMap?.signature===mapSignature(input,rv)?structuredClone(adoptedMap):null;
+        if(!map) {
+            let layout=lastLayout.layout;
+            if(locks.length && !lastPlan.electrical) {
+                const equipment=locks.map(n=>({...n,w:FACILITY_FOOTPRINTS[n.facility][n.rotated?1:0],h:FACILITY_FOOTPRINTS[n.facility][n.rotated?0:1],demand:0}));
+                const {pieces}=homelandPieces({...lastPlan,electrical:{equipment}},input);
+                const worker=new Worker(WORKER_URL.replace('worker.js','layout-worker.js'),{type:'module'});
+                run.worker=worker;status.textContent='Fitting the proposed map around your entered positions…';
+                layout=await new Promise((resolve,reject)=>{worker.onmessage=e=>resolve(e.data);worker.onerror=e=>reject(Error(e.message));worker.postMessage({pieces,cells:homelandPlots().filter(p=>p.number<=rv)});});
+                worker.terminate();if(placementRun!==run) return;
+            }
+            map=captureMap(layout,input,rv);
+        }
+        checkPhysicalMap(map,rv);
+        if(map.source==='generated' && lastLayout.layout.unplaced.length) throw Error('The calculated map is incomplete.');
+        let currentLayout=null, mapError='';
+        try {currentLayout=bindPhysicalMap(map,lastPlan,input);}
+        catch(e) {mapError=e.message;}
+        const byTile=new Map(currentLayout?.pieces.flatMap(p=>p.members.map(m=>[[m.x,m.y].join(','),m])));
+        const demandMap=map.rooms.map(m=>{
+            const job=byTile.get([m.x,m.y].join(','))||m;
+            const seconds=recipeFor(job.crop)?.electric_seconds;
+            return {...m,busy:!!job.crop||!!job.jobs?.length,potential:seconds && job.cycle ? job.cycle*1.2/seconds : 0};
+        });
+        const ctx={rv,input,inventory,locks,broader,relocate:placeEl('search-relocate').checked,seconds,evaluations,reference:lastPlan,map:[...demandMap,...(map.blocked||[]),{...map.storage,id:'storage',facility:'Storage Unit'}]};
+        const anchorNodes=locks.map(n=>n.facility===generator?{...n,mode:'electric',member:-1,lightning:0}:{...n,mode:n.facility===pole?'electric':'manual'});
+        validatePlacement(anchorNodes,{...ctx,locks:locks.map(n=>({...n,assignmentLocked:false}))});
+        run.counterfactual=locks.some(n=>{
+            if(!n.assignmentLocked || n.facility===pole) return false;
+            const actual=lastPlan.electrical?.equipment.find(e=>e.id===n.id);
+            if(n.facility!==generator) return (n.mode==='electric')!==!!actual?.demand;
+            if(input.aniimo?.startsWith('roster')) {
+                if(n.member===-2) return actual?.member==null;
+                return n.member!==(actual?.member??-1);
+            }
+            return n.lightning!==(actual?.lightning??0);
+        });
+        run.referenceReason=run.counterfactual?'The reference violates electrical assignment locks.':'';
+        if(mapError) {run.counterfactual=true;run.referenceReason='The reference does not fit the fixed map: '+mapError;}
+        if((lastPlan.commitments||[]).some(c=>!c.possible && c.amount>0)) {
+            run.counterfactual=true;run.referenceReason='The reference cannot meet a requested commitment.';
+        }
+        run.incumbent=run.counterfactual?null:lastPlan;run.ctx=ctx;run.map=map;
+        status.textContent='Finding legal generator sites, pole routes and machine groups…';
+        const worker=new Worker(WORKER_URL,{type:'module'});run.worker=worker;
+        clearTimeout(run.timer);
+        let count=0;
+        const finish=(reason)=>{
+            if(placementRun!==run) return;
+            worker.terminate();clearTimeout(run.timer);placementRun=null;placeEl('electric-stop').hidden=true;
+            status.textContent=(run.best?'Best feasible recommendation found. ':run.counterfactual?'No feasible recommendation found under the locks. ':'Keep the current plan. ')+
+                reason+' · '+count+' production solves · '+((performance.now()-start)/1000).toFixed(1)+' s. '+(run.counterfactual?run.referenceReason+' ':'')+
+                (run.best?'':run.compared?'Compared feasible alternatives: '+(run.compared-(run.ties||0))+' lower, '+(run.ties||0)+' tied. ':'No comparable feasible electrical alternative finished. ')+
+                'Heuristic search on '+(map.source==='generated'?'an Aniimax-generated map.':'the saved map.')+
+                (run.times?.length?' Completed evaluations: '+run.times.map(t=>(t/1000).toFixed(2)+' s').join(', ')+'.':'');
+            if(!run.best && !run.counterfactual) placeEl('placement-preview').textContent='Current and recommended: '+run.ctx.reference.achieved.map(([k,v])=>k+' '+Number(v.toPrecision(6))).join(', ')+' · Change 0.';
+            placeEl('placement-apply').hidden=!run.best;
+        };
+        run.finish=finish;
+        placeEl('electric-stop').hidden=false;
+        run.timer=setTimeout(()=>finish('Time budget reached'),Math.max(0,seconds*1000-(performance.now()-start)));
+        worker.onmessage=({data})=>{
+            if(placementRun!==run) return;
+            if(data.progress) {
+                const {plan,nodes,evaluations,ms,stage}=data.progress;count=evaluations;
+                status.textContent='Evaluating configuration '+count+' of '+ctx.evaluations+(stage?' · '+stage:'')+(ms?' · '+(ms/1000).toFixed(2)+' s for this solve':'');
+                if(ms!=null) (run.times??=[]).push(ms);
+                if(plan && !(plan.commitments||[]).some(c=>!c.possible && c.amount>0) && run.incumbent && comparePlans(plan,run.incumbent)<=0) {
+                    try {
+                        bindPhysicalMap({...map,rooms:relocatedRooms(map.rooms,nodes)},plan,input);
+                        run.compared=(run.compared||0)+1;
+                        if(comparePlans(plan,lastPlan)===0) run.ties=(run.ties||0)+1;
+                    } catch(e){run.rejected=e.message;}
+                }
+                if(plan && !(plan.commitments||[]).some(c=>!c.possible && c.amount>0) && (!run.incumbent || comparePlans(plan,run.incumbent)>0)) {
+                    try {
+                        const proposedMap={...map,rooms:relocatedRooms(map.rooms,nodes)};
+                        const layout=bindPhysicalMap(proposedMap,plan,input);
+                        run.best={plan,nodes,layout,map:proposedMap};run.incumbent=plan;previewPlacement(run);
+                    } catch(e) {run.rejected=e.message;}
+                }
+            } else {
+                const reason=!data.ok?data.error:count>=evaluations?'Production solve budget reached':'Generated candidates exhausted';
+                const detail=run.rejected||data.result?.failure;
+                finish(reason+(detail?' · '+detail:''));
+            }
+        };
+        worker.onerror=e=>finish(e.message);
+        worker.postMessage({id:1,type:'electrical_search',payload:ctx});
+    } catch(e) {discardPlacement();status.textContent=e.message;}
+}
+
+function initPlacement(undo) {
+    undoPlacement=undo?.applied===JSON.stringify(placementSettings())?undo:null;
+    placeEl("placement-undo").hidden=!undoPlacement;
+    let draft=null;
+    const picked=()=>placeEl('map-unit').value==='storage'?draft.storage:draft.rooms.find(r=>r.id===placeEl('map-unit').value);
+    const tell=msg=>{placeEl('placement-status').textContent=msg;};
+    const sync=()=>{const r=picked();placeEl('map-x').value=r.x;placeEl('map-y').value=r.y;};
+    function drawBlocks() {
+        placeEl('map-blocks').replaceChildren(...(draft.blocked||[]).map((r,i)=>{
+            const button=document.createElement('button');button.type='button';
+            button.textContent='Remove reserved '+r.w+' × '+r.h+' at '+r.x+', '+r.y;
+            button.onclick=()=>{draft.blocked.splice(i,1);drawBlocks();};return button;
+        }));
+    }
+    placeEl('map-block').onclick=()=>{
+        const rect={x:Number(placeEl('map-x').value),y:Number(placeEl('map-y').value),w:Number(placeEl('blocked-w').value),h:Number(placeEl('blocked-h').value)};
+        (draft.blocked??=[]).push(rect);drawBlocks();
+    };
+    placeEl('map-unit').onchange=sync;
+    placeEl('map-generated').onclick=()=>{
+        adoptedMap=null;saveInputsToStorage();discardPlacement();placeEl('map-fields').hidden=true;
+        if(lastPlan?.success) renderHomelandLayout(lastPlan);
+        tell('Using a generated Homeland layout.');
+    };
+    placeEl('map-load').onclick=()=>{
+        try {
+            if(!lastLayout) throw Error('Wait for the calculated layout.');
+            const input=placementInput(),rv=electricalRv();
+            draft=adoptedMap?.signature===mapSignature(input,rv)?structuredClone(adoptedMap):captureMap(lastLayout.layout,input,rv);
+            const select=placeEl('map-unit');
+            select.replaceChildren(new Option('Storage Unit','storage'),...draft.rooms.map(r=>new Option(r.facility+' ('+r.x+', '+r.y+')',r.id)));
+            placeEl('map-fields').hidden=false;sync();drawBlocks();
+        } catch(e) {tell(e.message);}
+    };
+    placeEl('map-move').onclick=()=>{
+        const r=picked(), dx=Number(placeEl('map-x').value)-r.x,dy=Number(placeEl('map-y').value)-r.y;
+        for(const m of r.group!=null?draft.rooms.filter(v=>v.group===r.group):[r]) {m.x+=dx;m.y+=dy;}
+        tell('Position entered. Save the layout to validate it.');
+    };
+    placeEl('map-rotate').onclick=()=>{
+        const r=picked();
+        if(r.group!=null) return tell('Environment groups retain their orientation.');
+        [r.w,r.h]=[r.h,r.w];r.rotated=!r.rotated;
+    };
+    placeEl('map-save').onclick=()=>{
+        try {
+            if(!draft || draft.signature!==mapSignature(placementInput(),electricalRv())) throw Error('Reload positions for this setup.');
+            checkPhysicalMap(draft,electricalRv());
+            for(const n of electricalNodes.filter(n=>Object.hasOwn(watts,n.facility))) {
+                const r=draft.rooms.find(m=>m.id===n.id);
+                if(!r || r.x!==n.x || r.y!==n.y) throw Error('Keep manually configured consumer positions consistent with the electrical editor.');
+            }
+            bindPhysicalMap(draft,lastPlan,placementInput());
+            adoptedMap={...structuredClone(draft),source:'player'};saveInputsToStorage();discardPlacement();
+            placeEl('map-fields').hidden=true;tell('Player-entered positions saved.');
+        } catch(e) {tell(e.message);}
+    };
+    drawSpares();
+    placeEl('spare-add').onclick=()=>{
+        const facility=placeEl('spare-kind').value,rv=electricalRv();
+        const level=facility===pole?1:Number(placeEl('spare-level').value),lightning=Number(placeEl('spare-lightning').value);
+        if(!Number.isInteger(level)||level<1||level>maxLevel(rv)||!Number.isInteger(lightning)||lightning<1||lightning>4||
+            [...electricalSpares,...electricalNodes].filter(n=>n.facility===facility).length>=limit(facility,rv)) {
+            placeEl('placement-status').textContent='Check the equipment level, Lightning level and RV placement limit.';return;
+        }
+        electricalSpares.push({id:crypto.randomUUID(),facility,level,lightning,member:-2});
+        discardPlacement();drawSpares();saveInputsToStorage();
+    };
+    placeEl('electric-improve').onclick=()=>startPlacement(false);
+    placeEl('electric-best').onclick=()=>startPlacement(true);
+    placeEl('electric-stop').onclick=()=>placementRun?.finish?.('Stopped');
+    placeEl('placement-dismiss').onclick=discardPlacement;
+    placeEl('placement-apply').onclick=()=>{
+        try {
+            const r=recommendation;
+            if(!r || r.stamp!==planningStamp() || !keepsCommitments(r.plan,r.ctx.reference)) throw Error('Setup changed. Search again.');
+            validatePlacement(r.nodes,r.ctx);bindPhysicalMap(r.map,r.plan,r.ctx.input);
+            const old=placementSettings();
+            const nodes=r.nodes.map(({relocated,...n})=>({...n,positionLocked:n.positionLocked??false,assignmentLocked:n.assignmentLocked??false}));
+            const ids=new Set(nodes.map(n=>n.id));
+            const next={electricEnabled:true,electricNodes:nodes,electricalSpares:r.ctx.inventory.filter(n=>!ids.has(n.id)),adoptedMap:{...r.map,source:'adopted'}};
+            applySettings(next,{old,applied:JSON.stringify(next)});
+            placeEl('placement-undo').hidden=false;
+            lastPlanInput={...r.ctx.input,...electricalConfig()};
+            plansBySetup={[selectedAniimoSetup()]:r.plan};showSelectedPlan();
+        } catch(e) {placeEl('placement-status').textContent=e.message;}
+    };
+    placeEl('placement-undo').onclick=()=>{
+        if(!undoPlacement || undoPlacement.applied!==JSON.stringify(placementSettings())) {
+            placeEl('placement-status').textContent='Electrical settings changed after application; undo would overwrite edits.';return;
+        }
+        applySettings(undoPlacement.old,null);placeEl('placement-undo').hidden=true;runFindPlan();
+    };
+}
+
 function getPlanInputValues() {
     // `facilityTiers` is the live source of truth for owned counts (kept in sync with the DOM by
     // `attachFacilityTierHandlers`), sent straight through as a list of tiers per facility; see
@@ -2621,13 +3573,15 @@ function getPlanInputValues() {
     if (isSimpleMode()) {
         const { facilities, modules } = simpleSetup(selectedHomeLevel());
         return {
-            currency: 'coins',
+            ...electricalConfig(), currency: 'coins',
             priorities: activePriorities(),
             prioritize_byproducts: false,
             level_up: levelUpInput(),
+            level_up_strategy: isLevelUpStrategy(),
             exclude: excludedRecipes(),
-            season: seasonActive(),
+            season: activeSeasonId(),
             season_currency_per_day: seasonCurrencyPerDay(),
+            commitments: commitmentsInput(),
             facilities,
             modules
         };
@@ -2649,13 +3603,15 @@ function getPlanInputValues() {
     };
 
     return {
-        currency: 'coins',
+        ...electricalConfig(), currency: 'coins',
         priorities: activePriorities(),
         prioritize_byproducts: false,
         level_up: levelUpInput(),
+        level_up_strategy: isLevelUpStrategy(),
         exclude: excludedRecipes(),
-        season: seasonActive(),
+        season: activeSeasonId(),
         season_currency_per_day: seasonCurrencyPerDay(),
+        commitments: commitmentsInput(),
         facilities,
         modules
     };
@@ -2758,7 +3714,9 @@ function renderProductBreakdown(goalResult) {
     // During the season, what each item counts toward the season's points.
     const season = lastPlan?.season_points != null;
     const pointsEach = new Map((lastPlan?.income_streams || []).map(s => [s.item_name, s.points || 0]));
-    document.getElementById('product-breakdown-points-header').hidden = !season;
+    const pointsHeader = document.getElementById('product-breakdown-points-header');
+    pointsHeader.hidden = !season;
+    pointsHeader.textContent = planSeason().points;
     const pointsCell = amount => season ? `<td>${amount > 0 ? formatNumber(amount) : '&mdash;'}</td>` : '';
 
     tbody.innerHTML = '';
@@ -2931,12 +3889,15 @@ function facilityPlanTableOf(groups) {
     `;
 }
 
+// Whether a row makes something the player picked under Planting and Crafting.
+const pickedRow = step => step.status === 'producing' && !!planContext?.committed?.has(madeItem(step.item_name));
+
 function planRows(rows) {
     return rows.map(step => `
                     <tr class="status-${step.status}">
                         <td data-label="Facility">${step.facility}</td>
                         <td data-label="Count">${step.facility_count}</td>
-                        <td data-label="Producing">${step.item_name ? prettyItem(step.item_name) : '-'}${unverifiedRowKeys.has(`${step.facility}|${step.item_name}`) ? '<span class="tag unverified" title="Not yet checked in game">unverified</span>' : ''}${step.item_name && step.status === 'producing' ? `<button type="button" class="skip-row" data-skip="${step.item_name}" title="Can't make this? Skip it and plan again" aria-label="Skip ${prettyItem(step.item_name)} and plan again">✕</button>` : ''}</td>
+                        <td data-label="Producing">${step.item_name ? prettyItem(step.item_name) : '-'}${unverifiedRowKeys.has(`${step.facility}|${step.item_name}`) ? '<span class="tag unverified" title="Not yet checked in game">unverified</span>' : ''}${pickedRow(step) ? '<span class="tag picked" title="You asked for this under Planting and Crafting">your pick</span>' : ''}${step.item_name && step.status === 'producing' && !pickedRow(step) ? `<button type="button" class="skip-row" data-skip="${step.item_name}" title="Can't make this? Skip it and plan again" aria-label="Skip ${prettyItem(step.item_name)} and plan again">✕</button>` : ''}</td>
                         <td data-label="Aniimo">${aniimoLabel(step)}</td>
                         <td data-label="Why">${prettyReason(step.reason)}</td>
                     </tr>
@@ -3013,6 +3974,14 @@ function renderAniimoSummary(plan) {
             g.where.set(place, (g.where.get(place) || 0) + step.facility_count);
         });
     });
+    for (const node of plan.electrical?.equipment || []) {
+        if (node.facility!==generator || !node.supply) continue;
+        const key='Generator Lightning '+node.lightning;
+        if (!groups.has(key)) groups.set(key,{label:key,ability:'Lightning',level:node.lightning,bonus:false,busy:0,where:new Map(),jobs:new Map()});
+        const group=groups.get(key);
+        group.busy++;
+        group.where.set(generator,(group.where.get(generator)||0)+1);
+    }
     // Environment buildings in use each keep an Aniimo busy (abilities confirmed in game; whether
     // level or personality matters isn't known yet, so any level is shown).
     const needsAniimo = (building, units, place) => {
@@ -3507,7 +4476,7 @@ function renderFacilityPlan(plan) {
     const container = document.getElementById('facility-plan-container');
     const steps = redistributeTurnFacilityRows(
         plan.coin_items || [],
-        facility => tierCount(lastPlanInput?.facilities?.[facility]),
+        facility => facility.includes(' / E') ? 1 : tierCount(lastPlanInput?.facilities?.[facility]) - (plan.electrical?.electric_units.filter(u=>u.facility===facility).length||0),
         takesTurns
     );
 
@@ -3642,7 +4611,7 @@ function updateRateDisplay(pickUnit = false) {
     if (!rows) {
         if (select.closest('#priority-rates')) rateLine.appendChild(select);
         const label = CURRENCY_LABELS[lastPlan.currency] || lastPlan.currency;
-        const points = lastPlan.season_points > 1e-12 ? ` + ${formatRate(lastPlan.season_points * multiplier)} ${SEASON.points}` : '';
+        const points = lastPlan.season_points > 1e-12 ? ` + ${formatRate(lastPlan.season_points * multiplier)} ${planSeason().points}` : '';
         document.getElementById('plan-rate').textContent = `${formatRate(lastPlan.rate_per_second * multiplier)} ${label}${points}${suffix}`;
         document.getElementById('rate-label').textContent = 'Your Rate';
         rateLine.style.display = '';
@@ -3695,7 +4664,7 @@ function priorityRows(plan) {
     }
     // During the season, points come with every season item sold, ranked or not.
     if (plan.season_points != null && !rows.some(r => r.target === 'season_points')) {
-        rows.push({ rank: null, target: 'season_points', label: SEASON.points, perSecond: plan.season_points, items: [], missing: null });
+        rows.push({ rank: null, target: 'season_points', label: planSeason().points, perSecond: plan.season_points, items: [], missing: null });
     }
     return rows;
 }
@@ -3719,6 +4688,9 @@ function updateRateUnitDisplays() {
 // called once per Calculate click (or facility/currency/module change), not on every goal
 // keystroke.
 function displayPlan(plan) {
+    discardPlacement();
+    document.getElementById("placement-panel").hidden=!plan.success || electricalRv()<12;
+    document.getElementById('electric-result').textContent=plan.electrical ? gridSummary(plan.electrical)+' — '+plan.electrical.equipment.map(n=>n.facility+' #'+n.number+': '+(n.facility===generator?n.supply.toFixed(0)+' W'+(n.member!=null?' (roster #'+(n.member+1)+')':''):n.grid?'grid '+n.grid:'Aniimo')).join(', ') : '';
     const resultsSection = document.getElementById('results-section');
     const errorEl = document.getElementById('error-message');
     const resultsContent = document.getElementById('results-content');
@@ -3728,7 +4700,7 @@ function displayPlan(plan) {
 
     if (!plan.success) {
         goalSection.style.display = 'none';
-        if (selectedSetupTab() === 'custom') {
+        if (!lastPlanInput?.electricity && selectedSetupTab() === 'custom') {
             showRosterShortfall();
             return;
         }
@@ -3757,8 +4729,11 @@ function displayPlan(plan) {
         const gap = Math.max(0, (plan.upper_bound - plan.rate_per_second) / plan.upper_bound * 100);
         explored.textContent = `Best plan found in the time allowed; the best possible is at most ${gap.toFixed(1)}% higher.`;
     } else {
+        if (plan.electrical) explored.textContent = 'Auto compared electrical and staffed configurations. Global optimality is unproven.';
+        else {
         const reason = plan.fallback_reason ? ` (${plan.fallback_reason})` : '';
         explored.textContent = `The exact planner couldn't run${reason}, so this plan comes from the backup planner and may not be the very best. Reloading the page usually fixes this.`;
+        }
     }
 
     const unverifiedEl = document.getElementById('plan-unverified');
@@ -3775,6 +4750,7 @@ function displayPlan(plan) {
     const skipped = planContext?.skipped || [];
     skippedEl.style.display = skipped.length ? 'block' : 'none';
     skippedEl.textContent = skipped.length ? `Skipping ${skipped.map(prettyItem).join(', ')}.` : '';
+    renderPlanCommitments(plan);
 
     renderSeedTable(plan);
     renderLevelUp(plan);
@@ -3808,6 +4784,7 @@ function displayGoal(goalResult) {
 // Solve for the best achievable plan (facilities + currency + modules); the heavier computation,
 // triggered explicitly by the Calculate button or Enter in a facility/module field.
 async function runFindPlan() {
+    discardPlacement();
     if (!wasmReady) {
         showError('Optimizer not ready. Please wait...');
         return;
@@ -3849,6 +4826,10 @@ async function runFindPlan() {
             // Only what the player skipped; locked special recipes are the default, not news.
             skipped: [...skippedRecipes].sort((a, b) => prettyItem(a).localeCompare(prettyItem(b))),
             simple: isSimpleMode(),
+            // Items the player picked under Planting and Crafting, tagged in the plan's tables.
+            committed: new Set(input.commitments.map(c => c.item)),
+            // The season the plan used, if any, so its currency and points keep their names.
+            season: input.season,
         };
         startProgress(input, runId);
 
@@ -3909,14 +4890,41 @@ async function runFindPlan() {
         lastPlan = null;
         showError(`Plan calculation failed: ${error.message}`);
     } finally {
-        if (runId !== planRunId) return;
-        btn.disabled = false;
-        btnText.style.display = 'inline';
-        btnLoading.style.display = 'none';
-        progressBar.style.display = 'none';
-        progressCaption.style.display = 'none';
-        progressFill.classList.remove('indeterminate');
+        if (runId === planRunId) resetPlanButton();
     }
+}
+
+// Puts the Find the best plan button back once a run is over or called off.
+function resetPlanButton() {
+    const btn = document.getElementById('optimize-btn');
+    btn.disabled = false;
+    btn.querySelector('.btn-text').style.display = 'inline';
+    btn.querySelector('.btn-loading').style.display = 'none';
+    document.getElementById('progress-bar-container').style.display = 'none';
+    document.getElementById('progress-bar-caption').style.display = 'none';
+    document.getElementById('progress-bar-fill').classList.remove('indeterminate');
+}
+
+// Takes the plans off the page and calls off any still being worked out, for an input change that
+// makes them wrong rather than just out of date (another season: its items, currency and points
+// would be shown under the new one's names). Bumping `planRunId` makes a run in flight drop its
+// results when they land.
+function clearPlanResults() {
+    planRunId++;
+    plansBySetup = {};
+    rankingsBySetup = {};
+    lastPlan = null;
+    lastPlanInput = null;
+    lastGoalResult = null;
+    planContext = null;
+    stopRanking();
+    stopSetupSolve();
+    stopLayout();
+    if (pendingWorkerRequests.size > 0) restartWorker();
+    progress = null;
+    renderProgress();
+    resetPlanButton();
+    document.getElementById('results-section').style.display = 'none';
 }
 
 // Compute time-to-goal against the already-computed `lastPlan`; cheap, safe to call on every
@@ -4042,6 +5050,7 @@ function formatRecipeInputs(recipe) {
             .map((mat, i) => `${amounts[i] ?? '?'}× ${prettyItem(mat)}`)
             .join(', ');
     }
+    if (recipe.season_seed_cost) return `${recipe.season_seed_cost} ${seasonById(recipe.season).currency}`;
     if (recipe.cost && recipe.cost > 0) {
         return `Plant cost: ${recipe.cost}`;
     }
@@ -4049,7 +5058,7 @@ function formatRecipeInputs(recipe) {
 }
 
 function formatRecipeYield(recipe) {
-    let text = `${recipe.yield_amount}`;
+    let text = `${recipe.yield_amount} × ${prettyItem(madeItem(recipe.name))}`;
     if (recipe.byproduct) {
         const [name, amount] = recipe.byproduct;
         text += ` <span class="hint small">(+${amount} ${name})</span>`;
@@ -4065,7 +5074,7 @@ function formatRecipeAniimo(recipe, facility) {
         (recipe.jobs || []).forEach(job => {
             const last = jobs[jobs.length - 1];
             // Watering is listed once per time it happens; show it as one job done twice.
-            if (last && last.job[0] === job[0]) last.times += 1;
+            if (last && last.job.every((value, i) => value === job[i])) last.times += 1;
             else jobs.push({ job, times: 1 });
         });
         if (jobs.length === 0) return '-';
@@ -4073,14 +5082,14 @@ function formatRecipeAniimo(recipe, facility) {
             `<span class="job"><span class="job-step">${step}${times > 1 ? ` &times;${times}` : ''}</span> ${abilityTag(ability)}${level > 1 ? ` Lv.${level}+` : ''}</span>`).join('')}</span>`;
     }
     const [ability, minLevel] = recipe.aniimo;
-    const best = `best Lv.${bestAniimoLevel(ability)}${facility.personality ? ' ' + facility.personality : ''}`;
+    const best = `best Lv.${defaultLevelFor(ability)}${facility.personality ? ' ' + facility.personality : ''}`;
     return `<span>${abilityTag(ability)} Lv.${minLevel}+<span class="recipe-best">${best}</span></span>`;
 }
 
 // "44 Home Coins", or what a level-up material is for.
 function formatRecipeSell(recipe) {
     if (recipe.sell_currency === 'none') return '<span class="hint small">RV level-ups</span>';
-    return `${formatNumber(recipe.sell_value)} ${recipe.sell_value === 1 ? 'Home Coin' : 'Home Coins'}`;
+    return `${formatNumber(recipe.sell_value)} ${CURRENCY_LABELS[recipe.sell_currency] || recipe.sell_currency}` + (recipe.season_points ? ` <span class="recipe-points">+ ${recipe.season_points} ${seasonById(recipe.season).points}</span>` : '');
 }
 
 function formatRecipeModule(recipe) {
@@ -4088,6 +5097,28 @@ function formatRecipeModule(recipe) {
     const [name, level] = recipe.module_requirement;
     const label = RECIPE_MODULE_LABELS[name] || name;
     return `${label} Lv.${level}`;
+}
+
+const FOOD_ENERGY_EXCLUSIONS = new Set([
+    'Mine', 'Well', 'Tidewhisper Sandcastle', 'Dewy House', 'Nimbus Bed', 'Starfall Hammock',
+    'Floral Windmill', 'Crafting Table', 'Phonolfactory Table', 'Joy Wheel Loom',
+    'Dance Pad Polisher', 'Aniipod Maker', 'Woodworking Bench', 'Chimney Kiln',
+]);
+const ENVIRONMENT_EXCLUSIONS = new Set([
+    'Mine', 'Well', 'Dewy House', 'Nimbus Bed', 'Starfall Hammock', 'Carousel Mill',
+    'Crafting Table', 'Claw Game Cooker', 'Jukebox Dryer', 'Simmering Pot', 'Phonolfactory Table',
+    'Bouncy Brew Keg', 'Blazing Stove', 'Pickling Jar', 'Joy Wheel Loom', 'Dance Pad Polisher',
+    'Aniipod Maker', 'Woodworking Bench', 'Chimney Kiln',
+]);
+
+function formatRecipeEnvironment(mode) {
+    if (!mode) return '-';
+    const building = { Warm: 'Heat Furnace', Scorching: 'Heat Furnace', Cool: 'Cooling Unit', Freeze: 'Cooling Unit', Adequate: 'Sunlamp' }[mode];
+    if (!building) return mode;
+    const size = environmentBuildingSize(building);
+    return `<svg class="recipe-environment" aria-hidden="true" viewBox="0 0 ${size} ${size}" style="background:${ENVIRONMENT_MODE_COLORS[mode]}">
+        ${environmentBuildingIcon(building, mode, size / 2, size / 2)}
+    </svg> ${mode}`;
 }
 
 // Renders one table per facility (grouped into category sections, same grouping/order as the
@@ -4103,6 +5134,19 @@ function renderRecipeTables(recipes) {
     });
     byFacility.forEach(list => {
         list.sort((a, b) => a.facility_level - b.facility_level || a.name.localeCompare(b.name));
+        for (let i = 0; i < list.length; i++) {
+            const upgrade = list[i];
+            if (!upgrade.module_requirement) continue;
+            const name = upgrade.name === 'premium_potato_soup' ? 'creamy_potato_soup'
+                : upgrade.name === 'premium_sweet_rice_wine' ? 'sweet_rice_drink'
+                : upgrade.name.replace(/^(quick|premium|advanced)_/, '');
+            const base = list.findIndex(r => r.name === name && r.facility_level === upgrade.facility_level);
+            if (base > i) {
+                list.splice(i, 1);
+                list.splice(base, 0, upgrade);
+                i--;
+            }
+        }
     });
 
     container.innerHTML = FACILITY_CATEGORIES.map(category => {
@@ -4112,17 +5156,19 @@ function renderRecipeTables(recipes) {
         const tables = facilitiesInCategory.map(f => {
             // `data-label` names each cell when rows stack on phones; empty cells are left out there.
             const cell = (label, value) => `<td data-label="${label}"${value === '-' ? ' class="empty"' : ''}>${value}</td>`;
-            // A row's classes: unchecked numbers, and items from an event that has ended.
-            const rowClass = r => [r.verified === false && 'unverified', r.season && SEASON.over && 'ended']
-                .filter(Boolean).join(' ');
-            const rows = byFacility.get(f.name).map(r => `
-                <tr${rowClass(r) ? ` class="${rowClass(r)}"` : ''}>
-                    <td class="recipe-name">${prettyItem(r.name)}${SPECIAL_NAMES.has(r.name) ? ' <span class="tag special" title="Takes a rare currency to unlock">special</span>' : ''}${r.season ? ` <span class="tag ${SEASON.over ? 'ended' : 'special'}" title="${SEASON.over ? `${SEASON.name} has ended; these are no longer available` : `${SEASON.name} only`}">season</span>` : ''}${r.verified === false ? ' <span class="info-icon" data-tooltip="Not yet checked in game.">?</span>' : ''}</td>
+            const recipes = byFacility.get(f.name);
+            const hasEnergy = !FOOD_ENERGY_EXCLUSIONS.has(f.name) && recipes.some(r => r.energy == null || r.energy > 0);
+            const hasEnvironment = !ENVIRONMENT_EXCLUSIONS.has(f.name) && recipes.some(r => r.environment == null || r.environment);
+            const rows = recipes.map(r => `
+                <tr${r.verified === true ? '' : ' class="unverified"'}>
+                    <td class="recipe-name">${prettyItem(r.name)}${SPECIAL_NAMES.has(r.name) ? ' <span class="tag special" title="Takes a rare currency to unlock">special</span>' : ''}${r.season ? ` <span class="tag special">${seasonById(r.season).name}</span>` : ''}</td>
                     ${cell('Level', r.facility_level)}
                     ${cell('Inputs', formatRecipeInputs(r))}
                     ${cell('Yield', formatRecipeYield(r))}
-                    ${cell('Time', r.workload ? `${r.workload} workload` : formatRecipeTime(r.production_time))}
-                    ${cell('Sell', formatRecipeSell(r))}
+                    ${cell('Time', r.workload ? `<span>${r.workload} workload${r.electric_seconds ? `<br><small>E-mode at 100%: ${formatRecipeTime(r.electric_seconds)}</small>` : ''}</span>` : formatRecipeTime(r.production_time))}
+                    ${cell('Sell', `<span>${formatRecipeSell(r)}</span>`)}
+                    ${hasEnergy ? cell('Food energy', r.energy ?? FOOD_ENERGY[r.name.replace(/^quick_/, '')] ?? '-') : ''}
+                    ${hasEnvironment ? cell('Environment', formatRecipeEnvironment(r.environment)) : ''}
                     ${cell('Module', formatRecipeModule(r))}
                     ${cell('Aniimo', formatRecipeAniimo(r, f))}
                 </tr>
@@ -4132,17 +5178,17 @@ function renderRecipeTables(recipes) {
                 <div class="facility-recipe-table">
                     <h4>${f.name}</h4>
                     <div class="table-wrapper">
-                        <table class="recipe-table">
+                        <table class="recipe-table${f.name === 'Farmland' ? ' farmland-recipes' : f.name === 'Woodland' ? '' : ' compact-recipes'}">
                             <thead>
                                 <tr>
                                     <th>Item</th>
                                     <th>Level</th>
                                     <th>Inputs</th>
                                     <th>Yield</th>
-                                    <th>Time <span class="info-icon" data-tooltip="Grow time for crops and trees, before watering takes an eighth off it twice. Everything else lists workload: at 100% Efficiency a processor gets through one workload a second, a gathering facility 1.25 on a level-2 recipe and 1.5 on a level-3 one. An Aniimo at the level a recipe needs works at 100%; higher levels are faster, up to level 4 (at a processor, 300% one level above, then +100% per level; at gathering facilities each level adds half a workload a second, reading as +50% on a level-1 recipe, +40% on a level-2 one and +33% on a level-3 one).">?</span></th>
+                                    <th>Time <span class="info-icon" data-tooltip="Crop times include watering. Other rows show workload; duration depends on the assigned Aniimo.">?</span></th>
                                     <th>Sell</th>
-                                    <th>Module</th>
-                                    <th>Aniimo <span class="info-icon" data-tooltip="The lowest ability level that can make this, and the best Aniimo for it: level 4, the top, with the facility's personality (+20% speed). For crops and trees, the ability each job needs, in order.">?</span></th>
+                                    ${hasEnergy ? '<th>Food energy</th>' : ''}${hasEnvironment ? '<th>Environment</th>' : ''}<th>Module</th>
+                                    <th>Aniimo <span class="info-icon" data-tooltip="Minimum ability and recommended worker. For crops and trees, actions are listed in order.">?</span></th>
                                 </tr>
                             </thead>
                             <tbody>${rows}</tbody>
@@ -4161,8 +5207,30 @@ function renderRecipeTables(recipes) {
     }).join('');
 }
 
+function filterCatalogue() {
+    const query = document.getElementById('catalogue-search').value.trim().toLocaleLowerCase();
+    let count = 0;
+    for (const group of document.querySelectorAll('#facilities-modal-container .facility-category')) {
+        let groupCount = 0;
+        for (const table of group.querySelectorAll('.facility-recipe-table')) {
+            const facility = table.querySelector('h4').textContent.toLocaleLowerCase();
+            let matches = 0;
+            for (const row of table.querySelectorAll('tbody tr')) {
+                row.hidden = !facility.includes(query) && !row.textContent.toLocaleLowerCase().includes(query);
+                if (!row.hidden) matches++;
+            }
+            table.hidden = matches === 0;
+            groupCount += matches;
+        }
+        group.hidden = groupCount === 0;
+        count += groupCount;
+    }
+    document.getElementById('catalogue-empty').hidden = count > 0;
+}
+
 window.showFacilities = async function() {
     document.getElementById('facilitiesModal').classList.add('show');
+    document.getElementById('catalogue-search').focus();
     if (recipesRendered) return;
     if (!wasmReady) {
         document.getElementById('facilities-loading-hint').textContent = 'Optimizer not ready. Please wait...';
@@ -4173,6 +5241,7 @@ window.showFacilities = async function() {
         const recipes = JSON.parse(recipesJson);
         renderRecipeTables(recipes);
         recipesRendered = true;
+        filterCatalogue();
         document.getElementById('facilities-loading-hint').style.display = 'none';
     } catch (error) {
         console.error('Failed to load recipe data:', error);
@@ -4182,6 +5251,7 @@ window.showFacilities = async function() {
 
 window.closeFacilities = function() {
     document.getElementById('facilitiesModal').classList.remove('show');
+    document.getElementById('facilitiesToggle').focus();
 }
 
 window.closeFacilitiesOnBackdrop = function(event) {
@@ -4204,13 +5274,22 @@ async function initApp() {
     renderFacilityCards();
     populateHomeLevels();
     populateLevelUpTargets();
+    document.getElementById('catalogue-search').addEventListener('input', filterCatalogue);
+    document.addEventListener('keydown', e => {
+        if (e.key === 'Escape' && document.getElementById('facilitiesModal').classList.contains('show')) closeFacilities();
+    });
+    initSeasonSelect();
     loadInputsFromStorage(savedData);
+    initElectrical(savedData);
+    initPlacement(sharedData?null:savedData?.placementUndo);
     attachAutoSave();
     attachFacilityTierHandlers();
     attachModeHandlers();
     attachStrategyHandlers();
     attachSkipHandlers();
     renderSkippedRecipes();
+    attachCommitmentHandlers();
+    renderCommitments();
     attachSpecialHandlers();
     renderSpecialRecipes();
     attachSeasonHandlers();
@@ -4272,7 +5351,7 @@ async function initApp() {
     // once at startup wouldn't reach a tier added later).
     document.querySelectorAll('input').forEach(input => {
         if (input.id === 'target-amount' || input.id === 'current-amount') return;
-        if (input.closest('#facilities-grid') || input.closest('#level-up-stock-grid') || input.id === 'skip-input') return;
+        if (input.closest('#facilities-grid') || input.closest('#level-up-stock-grid') || input.closest('#commitments-section') || input.id === 'skip-input') return;
         input.addEventListener('keypress', (e) => {
             if (e.key === 'Enter') {
                 runFindPlan();

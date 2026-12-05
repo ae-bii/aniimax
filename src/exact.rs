@@ -19,6 +19,10 @@
 //!   as [`crate::models::SEASON_POINTS`]. Season seeds cost the season currency, which plans treat
 //!   as unlimited (see [`crate::models::SeasonTerms`]) unless the player sets a daily budget:
 //!   `86400 * sum of seed_cost_r * b_r <= currency per day`.
+//! - The player's commitments (see [`crate::models::Commitment`]) hold whatever the goal: plots
+//!   or machines kept on an item are `sum of b_r * t_r >= units` over every recipe making it, so
+//!   the plan has to do something with what they make; an amount a day set aside comes off the
+//!   item's balance, `made >= used + sold + per_day / 86400`.
 //! - The objective is the target currency per second from everything sold; for coins, minus seed
 //!   costs (seeds are paid in coins, so they don't come off an Aniimo EXP total). A floor can
 //!   name another currency, so a plan keeps up the Aniimo EXP or Aniipods an earlier solve found
@@ -43,7 +47,7 @@ use crate::coverage::{
     facility_footprint, mode_temperature, single_building_options, temperature_mode, CoverageOption,
     building_size, pair_options_over_offsets, Offset, PairOption, PairSizes, Zone, ENVIRONMENT_GATED_FACILITIES,
 };
-use crate::models::{byproduct_item, FacilityCounts, ModuleLevels, ProductionItem};
+use crate::models::{byproduct_item, Commitment, CommitmentKind, FacilityCounts, ModuleLevels, ProductionItem};
 
 /// Whether plans may place two environment buildings to overlap, for the zone their temperatures
 /// make together. Confirmed in game: a plot reached by Scorching and Cool reads Warm and grows a
@@ -149,13 +153,28 @@ pub enum Goal<'a> {
     MostOf(&'a str),
     /// The soonest RV level-up: the most level-ups per day (see [`PACE_UNIT`]).
     LevelUp(&'a LevelUp),
-    /// The most currency per second while keeping up at least `pace` level-ups per day: the
-    /// fastest level-up, earning as much as it leaves room for.
-    EarnWhileLevelingUp(&'a LevelUp, f64),
-    /// With the pace and coins per second both kept, the most extra of what the level-up costs
-    /// (each as a share of its cost): spare Bench and Kiln time processes whatever the level-up
-    /// doesn't need yet, instead of leaving it raw.
-    StockUp(&'a LevelUp, f64, f64),
+    /// The most of `target` per second, a currency other than coins (season points), while
+    /// keeping up at least `pace` level-ups per day, which coins still pay for: during a season,
+    /// the fastest level-up with as much of the season as it leaves room for.
+    MostWhileLevelingUp(&'a LevelUp, f64, &'a str),
+    /// The most currency per second while keeping up at least `pace` level-ups per day and each
+    /// `(currency, per second)` floor (the season points the solve above found): the fastest
+    /// level-up, earning as much as it leaves room for.
+    EarnWhileLevelingUp(&'a LevelUp, f64, &'a [(String, f64)]),
+    /// With the pace, coins per second and floors all kept, the most extra of what the level-up
+    /// costs (each as a share of its cost): spare Bench and Kiln time processes whatever the
+    /// level-up doesn't need yet, instead of leaving it raw.
+    StockUp(&'a LevelUp, f64, f64, &'a [(String, f64)]),
+}
+
+impl Goal<'_> {
+    /// The `(byproduct or currency, per second)` floors a plan for this goal has to keep.
+    fn floors(&self) -> &[(String, f64)] {
+        match self {
+            Goal::Earn { floors } | Goal::EarnWhileLevelingUp(.., floors) | Goal::StockUp(.., floors) => floors,
+            Goal::MostOf(_) | Goal::LevelUp(_) | Goal::MostWhileLevelingUp(..) => &[],
+        }
+    }
 }
 
 /// What an RV level-up costs and what's already in stock, as `(item, amount)` with `"coins"` for
@@ -215,6 +234,24 @@ fn made_item<'a>(name: &'a str, all: &HashMap<&str, &ProductionItem>) -> &'a str
         Some(base) if all.contains_key(base) => base,
         _ => name,
     }
+}
+
+// Goal estimates follow the first batch from an active unit when electricity changes a recipe's timing.
+fn grid_lead_times<'a>(
+    plan: &ExactPlan, all: &HashMap<&'a str, &'a ProductionItem>,
+) -> Option<HashMap<&'a str, &'a ProductionItem>> {
+    if !plan.recipe_rates.keys().any(|name| name.contains("__grid")) { return None; }
+    let mut active = HashMap::<&str, &ProductionItem>::new();
+    for name in plan.recipe_rates.keys() {
+        let recipe = all[name.as_str()];
+        let made = made_item(name, all);
+        let key = all.get_key_value(made).map(|(&key, _)| key)?;
+        let first = active.entry(key).or_insert(recipe);
+        if recipe.production_time < first.production_time { *first = recipe; }
+    }
+    let mut times = all.clone();
+    times.extend(active);
+    Some(times)
 }
 
 /// What a model variable stands for.
@@ -319,6 +356,108 @@ fn season_budget<T: Copy>(rates: &[(&ProductionItem, T)]) -> Option<(f64, Vec<(T
     budget.map(|b| (b, spent))
 }
 
+/// Whether a plan can run `recipe` with these facilities and modules.
+fn usable(recipe: &ProductionItem, facility_counts: &FacilityCounts, module_levels: &ModuleLevels) -> bool {
+    facility_counts.get_count(&recipe.facility) > 0
+        && facility_counts.can_produce(&recipe.facility, recipe.facility_level)
+        && recipe.module_requirement.as_ref().is_none_or(|(m, l)| module_levels.can_use(m, *l))
+        && recipe.production_time > 0.0
+}
+
+/// How one of the player's commitments (see [`crate::models::Commitment`]) stands with these
+/// facilities and modules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommitmentStatus {
+    pub commitment: Commitment,
+    /// The facility that makes it, if any recipe in `items` does.
+    pub facility: Option<String>,
+    /// Whether any recipe making it can run here; a commitment that can't is left out of plans.
+    pub possible: bool,
+    /// For [`CommitmentKind::Units`], the units a plan keeps busy on it: the amount asked for,
+    /// unless season crops kept busy all day would need more seeds than the day's season budget
+    /// (see [`crate::models::SeasonTerms::currency_per_day`]), when every season pick is scaled
+    /// down alike to what the budget pays for. The amount itself for [`CommitmentKind::PerDay`].
+    pub held: f64,
+}
+
+/// Each commitment in `facility_counts`, in order, and whether these facilities and modules can
+/// make it.
+pub fn commitment_status(items: &[ProductionItem], facility_counts: &FacilityCounts, module_levels: &ModuleLevels) -> Vec<CommitmentStatus> {
+    let all: HashMap<&str, &ProductionItem> = items.iter().map(|i| (i.name.as_str(), i)).collect();
+    // A crop that wants a growing environment can only be kept if a building here provides it
+    // (a crop with a slower uncovered variant is covered by that).
+    let environment_owned = |recipe: &ProductionItem| {
+        let Some(environment) = recipe.environment.as_deref() else { return true };
+        !ENVIRONMENT_GATED_FACILITIES.iter().any(|(f, _)| *f == recipe.facility)
+            || ENVIRONMENT_BUILDINGS
+                .iter()
+                .any(|(building, modes)| modes.contains(&environment) && facility_counts.get_count(building) > 0)
+    };
+    let mut statuses: Vec<CommitmentStatus> = Vec::new();
+    // Season seeds a day for each pick's units kept busy all day, on its cheapest recipe.
+    let mut seeds_a_day: Vec<f64> = Vec::new();
+    for c in facility_counts.commitments() {
+        let making: Vec<&ProductionItem> = items.iter().filter(|r| made_item(&r.name, &all) == c.item).collect();
+        let runnable: Vec<&ProductionItem> =
+            making.iter().copied().filter(|r| usable(r, facility_counts, module_levels) && environment_owned(r)).collect();
+        let seeds = if c.kind == CommitmentKind::Units && !runnable.is_empty() {
+            runnable
+                .iter()
+                .map(|r| r.season.map_or(0.0, |s| s.seed_cost) * PACE_UNIT / r.production_time * c.amount)
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            0.0
+        };
+        seeds_a_day.push(seeds);
+        statuses.push(CommitmentStatus {
+            commitment: c.clone(),
+            facility: making.first().map(|r| r.facility.clone()),
+            possible: !runnable.is_empty(),
+            held: c.amount,
+        });
+    }
+    // The season seed budget a day is shared by every pick growing season crops. A player keeping
+    // plots on them doesn't replant through the night, so where all day would cost more than the
+    // budget, each pick keeps its plots busy for the share of the day the budget pays for, instead
+    // of no plan fitting at all.
+    let budget = items.iter().find_map(|i| i.season.and_then(|s| s.currency_per_day));
+    let needed: f64 = seeds_a_day.iter().sum();
+    if let Some(budget) = budget.filter(|&b| needed > b) {
+        // A hair under the budget, so the seeds don't sit exactly on its limit.
+        let share = budget / needed * (1.0 - 1e-6);
+        for (status, &seeds) in statuses.iter_mut().zip(&seeds_a_day) {
+            if seeds > 0.0 {
+                status.held = status.commitment.amount * share;
+            }
+        }
+    }
+    statuses
+}
+
+/// Units of `plan` busy making `item`, in any variant: each recipe's rate times its time per batch.
+pub fn busy_making(plan: &ExactPlan, items: &[ProductionItem], item: &str) -> f64 {
+    let all: HashMap<&str, &ProductionItem> = items.iter().map(|i| (i.name.as_str(), i)).collect();
+    plan.recipe_rates
+        .iter()
+        .filter_map(|(name, &rate)| all.get(name.as_str()).map(|r| (*r, rate)))
+        .filter(|(r, _)| made_item(&r.name, &all) == item)
+        .map(|(r, rate)| rate * r.production_time)
+        .sum()
+}
+
+/// Per second of each item the player sets aside (see [`CommitmentKind::PerDay`]), for every
+/// such commitment these facilities can make.
+fn kept_per_second(items: &[ProductionItem], facility_counts: &FacilityCounts, module_levels: &ModuleLevels) -> BTreeMap<String, f64> {
+    let mut kept: BTreeMap<String, f64> = BTreeMap::new();
+    for status in commitment_status(items, facility_counts, module_levels) {
+        let c = status.commitment;
+        if status.possible && c.kind == CommitmentKind::PerDay && c.amount > 0.0 {
+            *kept.entry(c.item).or_default() += c.amount / PACE_UNIT;
+        }
+    }
+    kept
+}
+
 /// Builds the model for `items` (production times already set for the Aniimo working them).
 fn build_model<'a>(
     items: &'a [ProductionItem],
@@ -328,15 +467,7 @@ fn build_model<'a>(
     goal: Goal,
 ) -> Model<'a> {
     let all: HashMap<&str, &ProductionItem> = items.iter().map(|i| (i.name.as_str(), i)).collect();
-    let recipes: Vec<&ProductionItem> = items
-        .iter()
-        .filter(|item| {
-            facility_counts.get_count(&item.facility) > 0
-                && facility_counts.can_produce(&item.facility, item.facility_level)
-                && item.module_requirement.as_ref().is_none_or(|(m, l)| module_levels.can_use(m, *l))
-                && item.production_time > 0.0
-        })
-        .collect();
+    let recipes: Vec<&ProductionItem> = items.iter().filter(|item| usable(item, facility_counts, module_levels)).collect();
     let mut model = Model {
         objective: Vec::new(),
         earnings: Vec::new(),
@@ -366,6 +497,24 @@ fn build_model<'a>(
     if let Some((budget, spent)) = season_budget(&rate_of) {
         model.constrain(spent.into_iter().map(|(v, cost)| (v, cost * PACE_UNIT)).collect(), ComparisonOp::Le, budget);
     }
+    // What the player makes regardless: at least that many units busy on the item, across every
+    // recipe making it. Busy, not just set aside, so the plan has to do something with what they
+    // make. One that nothing here can make is left out, and one the season budget can't keep busy
+    // all day is held to what it can (see `commitment_status`).
+    for status in commitment_status(items, facility_counts, module_levels) {
+        let commitment = &status.commitment;
+        if !status.possible || commitment.kind != CommitmentKind::Units {
+            continue;
+        }
+        let busy: Vec<(usize, f64)> = rate_of
+            .iter()
+            .filter(|(recipe, _)| made_item(&recipe.name, &all) == commitment.item)
+            .map(|&(recipe, rate)| (rate, recipe.production_time))
+            .collect();
+        if status.held > 0.0 && !busy.is_empty() {
+            model.constrain(busy, ComparisonOp::Ge, status.held);
+        }
+    }
 
     // Item balances: made >= used + sold.
     let mut balance: BTreeMap<&str, Vec<(usize, f64)>> = BTreeMap::new();
@@ -383,11 +532,12 @@ fn build_model<'a>(
         }
     }
     // A floor naming a currency ("aniimo_exp", "aniipods") keeps a plan making that much of it
-    // while it earns `currency`; those items need sell variables too, worth nothing here.
-    let floor_currencies: Vec<&str> = match goal {
-        Goal::Earn { floors } => floors.iter().map(|(name, _)| name.as_str()).collect(),
-        _ => Vec::new(),
-    };
+    // while it earns `currency`; those items need sell variables too, worth nothing here. So does
+    // the season's points a level-up plan makes the most of while coins pay for the level-up.
+    let mut floor_currencies: Vec<&str> = goal.floors().iter().map(|(name, _)| name.as_str()).collect();
+    if let Goal::MostWhileLevelingUp(_, _, target) = goal {
+        floor_currencies.push(target);
+    }
     let mut sold_of: Vec<(usize, &ProductionItem)> = Vec::new();
     for (&item_name, terms) in &mut balance {
         if let Some(&item) = all.get(item_name) {
@@ -405,7 +555,9 @@ fn build_model<'a>(
         Goal::LevelUp(level_up) => Some((level_up, 0.0)),
         // Slack of 0.01% (about 9 seconds a day): `pace` is another solve's maximum, and the pace
         // terms are small enough that a tighter floor sits inside the solver's tolerances.
-        Goal::EarnWhileLevelingUp(level_up, pace) | Goal::StockUp(level_up, pace, _) => Some((level_up, pace * (1.0 - 1e-4))),
+        Goal::MostWhileLevelingUp(level_up, pace, _)
+        | Goal::EarnWhileLevelingUp(level_up, pace, _)
+        | Goal::StockUp(level_up, pace, ..) => Some((level_up, pace * (1.0 - 1e-4))),
         _ => None,
     };
     if let Some((level_up, min_pace)) = level_up {
@@ -416,7 +568,7 @@ fn build_model<'a>(
         let mut earned = coin_terms.clone();
         earned.push((pace, per_pace(currency)));
         model.constrain(earned, ComparisonOp::Ge, 0.0);
-        if let Goal::StockUp(_, _, coins) = goal {
+        if let Goal::StockUp(_, _, coins, _) = goal {
             // Slack of 0.1%: `coins` is another solve's maximum, and a tighter floor can leave no
             // whole-unit plan the independent re-check accepts (seen at RV 9 and 14).
             model.constrain(coin_terms, ComparisonOp::Ge, coins - 1e-3 * coins.abs());
@@ -437,6 +589,13 @@ fn build_model<'a>(
                 model.objective.iter_mut().for_each(|c| *c = 0.0);
                 model.objective[pace] = 1.0;
             }
+            Goal::MostWhileLevelingUp(_, _, target) => {
+                // Coins still have to cover the level-up (above); what's left goes to `target`.
+                model.objective.iter_mut().for_each(|c| *c = 0.0);
+                for &(sold, item) in &sold_of {
+                    model.objective[sold] = item.earns(target);
+                }
+            }
             Goal::StockUp(..) => {
                 // Coins only break ties, so anything spare (clay a Mine makes beyond what's used,
                 // say) still sells instead of piling up; far too little to cost a level-up item.
@@ -454,8 +613,10 @@ fn build_model<'a>(
             _ => {}
         }
     }
-    for terms in balance.into_values() {
-        model.constrain(terms, ComparisonOp::Ge, 0.0);
+    // What the player sets aside comes out of its item's balance like a sale that earns nothing.
+    let kept = kept_per_second(items, facility_counts, module_levels);
+    for (name, terms) in balance {
+        model.constrain(terms, ComparisonOp::Ge, kept.get(name).copied().unwrap_or(0.0));
     }
 
     // Owned units per facility, by level: a recipe needing level L can only use units at L or
@@ -599,29 +760,29 @@ fn build_model<'a>(
             })
             .collect()
     };
+    for (resource, floor) in goal.floors() {
+        if *floor <= 0.0 {
+            continue;
+        }
+        let byproduct = byproduct_terms(resource);
+        if !byproduct.is_empty() {
+            // A hair of slack: the floor is another solve's exact maximum.
+            model.constrain(byproduct, ComparisonOp::Ge, floor * (1.0 - 1e-6));
+            continue;
+        }
+        // Otherwise it's a currency: everything sold for it, at its value, less seed costs
+        // for coins (seeds are paid in coins).
+        let mut sold: Vec<(usize, f64)> =
+            sold_of.iter().filter(|(_, item)| item.earns(resource) > 0.0).map(|&(v, item)| (v, item.earns(resource))).collect();
+        if resource == "coins" {
+            sold.extend(rate_of.iter().filter(|(r, _)| r.cost.unwrap_or(0.0) > 0.0).map(|&(r, v)| (v, -r.cost.unwrap_or(0.0))));
+        }
+        if !sold.is_empty() {
+            model.constrain(sold, ComparisonOp::Ge, floor * (1.0 - 1e-4));
+        }
+    }
     match goal {
-        Goal::Earn { floors } => {
-            for (resource, floor) in floors {
-                if *floor <= 0.0 {
-                    continue;
-                }
-                let byproduct = byproduct_terms(resource);
-                if !byproduct.is_empty() {
-                    // A hair of slack: the floor is another solve's exact maximum.
-                    model.constrain(byproduct, ComparisonOp::Ge, floor * (1.0 - 1e-6));
-                    continue;
-                }
-                // Otherwise it's a currency: everything sold for it, at its value, less seed costs
-                // for coins (seeds are paid in coins).
-                let mut sold: Vec<(usize, f64)> =
-                    sold_of.iter().filter(|(_, item)| item.earns(resource) > 0.0).map(|&(v, item)| (v, item.earns(resource))).collect();
-                if resource == "coins" {
-                    sold.extend(rate_of.iter().filter(|(r, _)| r.cost.unwrap_or(0.0) > 0.0).map(|&(r, v)| (v, -r.cost.unwrap_or(0.0))));
-                }
-                if !sold.is_empty() {
-                    model.constrain(sold, ComparisonOp::Ge, floor * (1.0 - 1e-4));
-                }
-            }
+        Goal::Earn { .. } => {
             // Maximizing a byproduct (Wood Blocks, Mineral Sand) rather than a currency.
             let byproduct = byproduct_terms(currency);
             if !byproduct.is_empty() {
@@ -637,7 +798,7 @@ fn build_model<'a>(
                 model.objective[v] += amount;
             }
         }
-        Goal::LevelUp(_) | Goal::EarnWhileLevelingUp(..) | Goal::StockUp(..) => {}
+        Goal::LevelUp(_) | Goal::MostWhileLevelingUp(..) | Goal::EarnWhileLevelingUp(..) | Goal::StockUp(..) => {}
     }
     // With the player's own Aniimo (see `Crew`), each member's day covers everything it works:
     // a recipe's time per batch at its rate, or at a facility it lives in, the whole day per unit.
@@ -1074,6 +1235,22 @@ pub fn check_plan(
         }
     }
     let rates: Vec<(&ProductionItem, f64)> = plan.recipe_rates.iter().filter_map(|(n, &r)| Some((*all.get(n.as_str())?, r))).collect();
+    for status in commitment_status(items, facility_counts, module_levels) {
+        let c = &status.commitment;
+        if !status.possible || c.kind != CommitmentKind::Units {
+            continue;
+        }
+        let busy = busy_making(plan, items, &c.item);
+        if busy < status.held - TOLERANCE * status.held.max(1.0) {
+            return Err(format!("{} should keep {} units busy but keeps {busy}", c.item, status.held));
+        }
+    }
+    for (name, per_second) in kept_per_second(items, facility_counts, module_levels) {
+        match made.iter_mut().find(|(item, _)| **item == name) {
+            Some((_, left)) => *left -= per_second,
+            None => return Err(format!("{name} should be set aside but isn't made")),
+        }
+    }
     if let Some((budget, spent)) = season_budget(&rates) {
         let per_day: f64 = spent.iter().map(|(rate, cost)| rate * cost).sum::<f64>() * PACE_UNIT;
         if per_day > budget * (1.0 + TOLERANCE) + TOLERANCE {
@@ -1323,7 +1500,8 @@ pub fn target_streams(exact: &ExactPlan, items: &[ProductionItem], target: &str)
         return Vec::new();
     }
     let all: HashMap<&str, &ProductionItem> = items.iter().map(|i| (i.name.as_str(), i)).collect();
-    let lead = |name: &str| crate::optimizer::item_lead_time(name, &all, 0);
+    let grid_times = grid_lead_times(exact, &all);
+    let lead = |name: &str| crate::optimizer::item_lead_time(name, grid_times.as_ref().unwrap_or(&all), 0);
     let byproduct: Vec<(f64, f64)> = exact
         .recipe_rates
         .iter()
@@ -1455,6 +1633,8 @@ pub fn to_production_plan(
 ) -> crate::models::ProductionPlan {
     use crate::models::{EnvironmentAssignment, FacilityPlacement, PlanProduct, PlanStep, PlanStepStatus};
     let all: HashMap<&str, &ProductionItem> = items.iter().map(|i| (i.name.as_str(), i)).collect();
+    let grid_times = grid_lead_times(exact, &all);
+    let lead = |name: &str| crate::optimizer::item_lead_time(name, grid_times.as_ref().unwrap_or(&all), 0);
     let is_grower = |facility: &str| !items.iter().any(|i| i.facility == facility && i.raw_materials.is_some());
 
     // What each made item goes to: the recipes using it, and whether the rest sells.
@@ -1473,6 +1653,19 @@ pub fn to_production_plan(
         // Made, not sold, not all used up and not sellable: kept for the level-up.
         let sellable = all.get(made).is_some_and(|item| item.sell_currency != "none" && item.sell_value > 0.0);
         let kept = exact.pace.is_some() && !sells && !sellable && net_rates(exact, items).get(made).is_some_and(|&n| n > 1e-9);
+        // Some set aside for the player (see `CommitmentKind::PerDay`).
+        let set_aside = facility_counts.commitments().iter().find(|c| c.kind == CommitmentKind::PerDay && c.item == made);
+        if let Some(c) = set_aside {
+            let mut parts = Vec::new();
+            if !uses.is_empty() {
+                parts.push(format!("Used for {}", uses.join(", ")));
+            }
+            parts.push(format!("{} a day set aside for you", c.amount));
+            if sells {
+                parts.push("the rest sells directly".to_string());
+            }
+            return parts.join("; ");
+        }
         match (uses.is_empty(), sells || kept) {
             (true, _) if kept => "For the level-up".to_string(),
             (true, _) => "Sells directly".to_string(),
@@ -1584,7 +1777,7 @@ pub fn to_production_plan(
                 sell_value: item.sell_value,
                 rate_per_second: units * item.sell_value,
                 units_per_second: units,
-                lead_time: crate::optimizer::item_lead_time(name, &all, 0),
+                lead_time: lead(name),
                 total_units: 0.0,
                 total_value: 0.0,
             })
@@ -1614,8 +1807,10 @@ pub fn to_production_plan(
     for (name, &units) in &exact.units {
         let Some(recipe) = all.get(name.as_str()) else { continue };
         if let Some((resource, amount)) = &recipe.byproduct {
-            let rate = units as f64 * *amount as f64 / recipe.production_time;
-            byproduct_rates.push((resource.clone(), rate, crate::optimizer::item_lead_time(name, &all, 0)));
+            let batches = if grid_times.is_some() {
+                exact.recipe_rates.get(name).copied().unwrap_or(0.0)
+            } else { units as f64 / recipe.production_time };
+            byproduct_rates.push((resource.clone(), batches * *amount as f64, lead(name)));
         }
     }
 
